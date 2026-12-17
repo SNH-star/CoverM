@@ -980,37 +980,56 @@ pub fn generate_bam_maker_generator_from_reads(
         .prefix("coverm-make-samtools-sort")
         .tempfile()
         .expect("Failed to create tempfile as samtools sort prefix");
-    let cmd_string = format!(
-        "set -e -o pipefail; \
-         {} 2>{} \
-         | samtools sort {}-T '{}' -l0 -@ {} 2>{} \
-         | samtools view {} -b -@ {} -o '{}' 2>{}",
-        // Mapping program
-        mapping_command,
-        mapping_log
-            .to_str()
-            .expect("Failed to convert tempfile path to str"),
-        // samtools
-        samtools_sort_memory_arg(),
-        bwa_sort_prefix
-            .path()
-            .to_str()
-            .expect("Failed to convert bwa_sort_prefix tempfile to str"),
-        threads - 1,
-        samtools2_log
-            .to_str()
-            .expect("Failed to convert tempfile path to str"),
-        // samtools view
-        match discard_unmapped {
-            true => "-F4",
-            false => "",
-        },
-        threads - 1,
-        cached_bam_file,
-        samtools_view_cache_log
-            .to_str()
-            .expect("Failed to convert tempfile path to str")
-    );
+    // When discarding unmapped reads, filter (-F4) *before* samtools sort so
+    // unmapped reads are never sorted or spilled to temp disk. When keeping all
+    // reads, let samtools sort write the output BAM directly without a redundant
+    // samtools view pipe.
+    let cmd_string = if discard_unmapped {
+        format!(
+            "set -e -o pipefail; \
+             {} 2>{} \
+             | samtools view -F4 -u -@ {} 2>{} \
+             | samtools sort {}-T '{}' -@ {} -o '{}' 2>{}",
+            mapping_command,
+            mapping_log
+                .to_str()
+                .expect("Failed to convert tempfile path to str"),
+            threads - 1,
+            samtools_view_cache_log
+                .to_str()
+                .expect("Failed to convert tempfile path to str"),
+            samtools_sort_memory_arg(),
+            bwa_sort_prefix
+                .path()
+                .to_str()
+                .expect("Failed to convert bwa_sort_prefix tempfile to str"),
+            threads - 1,
+            cached_bam_file,
+            samtools2_log
+                .to_str()
+                .expect("Failed to convert tempfile path to str"),
+        )
+    } else {
+        format!(
+            "set -e -o pipefail; \
+             {} 2>{} \
+             | samtools sort {}-T '{}' -@ {} -o '{}' 2>{}",
+            mapping_command,
+            mapping_log
+                .to_str()
+                .expect("Failed to convert tempfile path to str"),
+            samtools_sort_memory_arg(),
+            bwa_sort_prefix
+                .path()
+                .to_str()
+                .expect("Failed to convert bwa_sort_prefix tempfile to str"),
+            threads - 1,
+            cached_bam_file,
+            samtools2_log
+                .to_str()
+                .expect("Failed to convert tempfile path to str"),
+        )
+    };
     debug!("Queuing cmd_string: {cmd_string}");
     let mut cmd = std::process::Command::new("bash");
     cmd.arg("-c")
