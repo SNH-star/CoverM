@@ -1245,7 +1245,7 @@ mod tests {
     #[test]
     fn test_two_contigs_trimmed_mean() {
         test_streaming_with_stream(
-            "2seqs.reads_for_seq1_and_seq2\ts\t1.08875\n",
+            "2seqs.reads_for_seq1_and_seq2\ts\t1.086875\n",
             generate_named_bam_readers_from_bam_files(vec![
                 "tests/data/2seqs.reads_for_seq1_and_seq2.bam",
             ]),
@@ -1266,7 +1266,7 @@ mod tests {
         geco.insert("seq1".to_string(), genome1);
         geco.insert("seq2".to_string(), genome1);
         test_contig_names_with_stream(
-            "2seqs.reads_for_seq1_and_seq2\ts\t1.08875\n",
+            "2seqs.reads_for_seq1_and_seq2\ts\t1.086875\n",
             generate_named_bam_readers_from_bam_files(vec![
                 "tests/data/2seqs.reads_for_seq1_and_seq2.bam",
             ]),

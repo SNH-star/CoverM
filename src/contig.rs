@@ -494,7 +494,7 @@ mod tests {
         // From https://bitbucket.org/berkeleylab/metabat/issues/48/jgi_summarize_bam_contig_depths-coverage
         test_with_stream(
             &("7seqs.reads_for_seq1_and_seq2\tgenome2~seq1\t1.4117647\t1.3049262\n".to_owned()
-                + "7seqs.reads_for_seq1_and_seq2\tgenome5~seq2\t1.2435294\t0.6862065\n"),
+                + "7seqs.reads_for_seq1_and_seq2\tgenome5~seq2\t1.2435294\t0.68620664\n"),
             generate_named_bam_readers_from_bam_files(vec![
                 "tests/data/7seqs.reads_for_seq1_and_seq2.bam",
             ]),
@@ -525,7 +525,7 @@ mod tests {
     fn test_variance_estimator_all_bases_covered() {
         // In the past this threw up a underflow error
         test_with_stream(
-            "k141_2005182	k141_2005182	5.107387\n",
+            "k141_2005182	k141_2005182	5.1073875\n",
             generate_named_bam_readers_from_bam_files(vec!["tests/data/k141_2005182.bam"]),
             &mut vec![CoverageEstimator::new_estimator_variance(0.0, 75)],
             false,
@@ -538,7 +538,7 @@ mod tests {
         // In the past this threw up a underflow error
         let reads_mapped = test_with_stream(
             "2seqs.reads_for_seq1_and_seq2	seq1	1.3049262\n\
-               2seqs.reads_for_seq1_and_seq2	seq2	0.6862065\n",
+               2seqs.reads_for_seq1_and_seq2	seq2	0.68620664\n",
             generate_named_bam_readers_from_bam_files(vec![
                 "tests/data/2seqs.reads_for_seq1_and_seq2.bam",
             ]),
