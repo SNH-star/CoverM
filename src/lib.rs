@@ -167,6 +167,9 @@ fn nm(record: &rust_htslib::bam::Record) -> u64 {
             rust_htslib::bam::record::Aux::U8(v) => v as u64,
             rust_htslib::bam::record::Aux::U16(v) => v as u64,
             rust_htslib::bam::record::Aux::U32(v) => v as u64,
+            rust_htslib::bam::record::Aux::I8(v) => v.max(0) as u64,
+            rust_htslib::bam::record::Aux::I16(v) => v.max(0) as u64,
+            rust_htslib::bam::record::Aux::I32(v) => v.max(0) as u64,
             _ => panic!(
                 "Unexpected data type of NM aux tag, found {:?} from record {:?}",
                 value, record
@@ -185,15 +188,15 @@ fn nm(record: &rust_htslib::bam::Record) -> u64 {
 
 fn aux_as(record: &rust_htslib::bam::Record) -> i64 {
     match record.aux("AS".as_bytes()) {
-        Ok(value) => {
-            if let rust_htslib::bam::record::Aux::U8(v) = value {
-                v as i64
-            } else if let rust_htslib::bam::record::Aux::U16(v) = value {
-                v as i64
-            } else {
-                panic!("Unexpected data type of AS aux tag, found {:?}", value)
-            }
-        }
+        Ok(value) => match value {
+            rust_htslib::bam::record::Aux::U8(v) => v as i64,
+            rust_htslib::bam::record::Aux::U16(v) => v as i64,
+            rust_htslib::bam::record::Aux::U32(v) => v as i64,
+            rust_htslib::bam::record::Aux::I8(v) => v as i64,
+            rust_htslib::bam::record::Aux::I16(v) => v as i64,
+            rust_htslib::bam::record::Aux::I32(v) => v as i64,
+            _ => panic!("Unexpected data type of AS aux tag, found {:?}", value),
+        },
         Err(e) => {
             panic!(
                 "Mapping record encountered that does not have an 'AS' \
