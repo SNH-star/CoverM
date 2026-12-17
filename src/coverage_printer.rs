@@ -220,8 +220,11 @@ pub fn print_sparse_cached_coverage_taker(
 
                     if let Some(reads_mapped_per_sample) = reads_mapped_per_sample.as_ref() {
                         let reads_mapped = &reads_mapped_per_sample[current_stoit_index];
-                        let fraction_mapped =
-                            reads_mapped.num_mapped_reads as f32 / reads_mapped.num_reads as f32;
+                        let fraction_mapped = if reads_mapped.num_reads == 0 {
+                            0.0
+                        } else {
+                            reads_mapped.num_mapped_reads as f32 / reads_mapped.num_reads as f32
+                        };
                         coverage_multipliers[*i] = Some(fraction_mapped);
                     }
                 }
@@ -323,17 +326,17 @@ pub fn print_sparse_cached_coverage_taker(
                             let num_mapped_reads = reads_mapped_per_sample.unwrap()
                                 [current_stoit_index]
                                 .num_mapped_reads;
+                            let total = coverage_totals[i].unwrap();
                             write!(
                                 print_stream,
                                 "\t{}",
-                                match num_mapped_reads == 0 {
-                                    true => 0.0,
+                                if num_mapped_reads == 0 || total == 0.0 || coverages[i] == 0.0 {
+                                    0.0
+                                } else {
                                     // TPM can be calculated from RPKM - see
                                     // https://haroldpimentel.wordpress.com/2014/05/08/what-the-fpkm-a-review-rna-seq-expression-units/
-                                    false =>
-                                        (coverages[i].ln() - coverage_totals[i].unwrap().ln()).exp()
-                                            as f64
-                                            * (10u64.pow(6) as f64),
+                                    (coverages[i].ln() - total.ln()).exp() as f64
+                                        * (10u64.pow(6) as f64)
                                 }
                             )
                             .unwrap();
@@ -388,7 +391,13 @@ pub fn print_dense_cached_coverage_taker(
             let coverage_multipliers: Vec<f32> = match reads_mapped_per_sample {
                 Some(rm) => rm
                     .iter()
-                    .map(|r| r.num_mapped_reads as f32 / r.num_reads as f32)
+                    .map(|r| {
+                        if r.num_reads == 0 {
+                            0.0
+                        } else {
+                            r.num_mapped_reads as f32 / r.num_reads as f32
+                        }
+                    })
                     .collect(),
                 None => vec![],
             };
@@ -489,7 +498,7 @@ pub fn print_dense_cached_coverage_taker(
                                     // Divide first because then there are fewer
                                     // rounding errors, particularly when
                                     // coverage == coverage_total
-                                    /coverage_totals[stoit_i][i].unwrap()
+                                    / coverage_totals[stoit_i][i].unwrap()
                                     * 100.0
                                     * coverage_multipliers[stoit_i]
                             )
@@ -517,18 +526,16 @@ pub fn print_dense_cached_coverage_taker(
                             );
                             let num_mapped_reads =
                                 reads_mapped_per_sample.unwrap()[stoit_i].num_mapped_reads;
+                            let total = coverage_totals[stoit_i][i].unwrap();
                             write!(
                                 print_stream,
                                 "\t{}",
-                                match num_mapped_reads == 0 {
-                                    true => 0.0,
+                                if num_mapped_reads == 0 || total == 0.0 || coverages[i] == 0.0 {
+                                    0.0
+                                } else {
                                     // TPM can be calculated from RPKM - see
                                     // https://haroldpimentel.wordpress.com/2014/05/08/what-the-fpkm-a-review-rna-seq-expression-units/
-                                    false =>
-                                        (coverages[i].ln()
-                                            - coverage_totals[stoit_i][i].unwrap().ln())
-                                        .exp()
-                                            * (10u64.pow(6) as f32),
+                                    (coverages[i].ln() - total.ln()).exp() * (10u64.pow(6) as f32)
                                 }
                             )
                             .unwrap();
