@@ -13,6 +13,100 @@ use genomes_and_contigs::GenomesAndContigs;
 use mosdepth_genome_coverage_estimators::*;
 use ReadsMapped;
 
+/// Parallel multi-BAM variant of `mosdepth_genome_coverage_with_contig_names`
+/// for `Send` BAM-file generators. Processes multiple BAMs concurrently while
+/// replaying results into `coverage_taker` in exact original BAM order.
+pub fn mosdepth_genome_coverage_with_contig_names_parallel<
+    R: NamedBamReader,
+    G: NamedBamReaderGenerator<R> + Send,
+    T: CoverageTaker,
+>(
+    bam_readers: Vec<G>,
+    contigs_and_genomes: &GenomesAndContigs,
+    coverage_taker: &mut T,
+    print_zero_coverage_genomes: bool,
+    flag_filters: &FlagFilter,
+    coverage_estimators: &mut [CoverageEstimator],
+    threads: u16,
+) -> Vec<ReadsMapped> {
+    let num_bams = bam_readers.len();
+    if num_bams <= 1 || threads <= 1 {
+        return mosdepth_genome_coverage_with_contig_names(
+            bam_readers,
+            contigs_and_genomes,
+            coverage_taker,
+            print_zero_coverage_genomes,
+            flag_filters,
+            coverage_estimators,
+            threads,
+        );
+    }
+
+    let total_threads = threads as usize;
+    let num_workers = (total_threads / 8).min(num_bams);
+    if num_workers <= 1 {
+        return mosdepth_genome_coverage_with_contig_names(
+            bam_readers,
+            contigs_and_genomes,
+            coverage_taker,
+            print_zero_coverage_genomes,
+            flag_filters,
+            coverage_estimators,
+            threads,
+        );
+    }
+    let threads_per_worker = (total_threads / num_workers).max(1) as u16;
+    debug!(
+        "Processing {} BAM files in parallel (genome mode) with {} workers ({} threads/worker)",
+        num_bams, num_workers, threads_per_worker
+    );
+
+    let queue: std::sync::Mutex<std::collections::VecDeque<(usize, G)>> =
+        std::sync::Mutex::new(bam_readers.into_iter().enumerate().collect());
+    let results: std::sync::Mutex<Vec<Option<(RecordedCoverageTaker, ReadsMapped)>>> =
+        std::sync::Mutex::new((0..num_bams).map(|_| None).collect());
+
+    std::thread::scope(|s| {
+        for _ in 0..num_workers {
+            let queue_ref = &queue;
+            let results_ref = &results;
+            let base_estimators: Vec<CoverageEstimator> = coverage_estimators.to_vec();
+            s.spawn(move || loop {
+                let item = {
+                    let mut q = queue_ref.lock().unwrap();
+                    q.pop_front()
+                };
+                let (idx, bam_gen) = match item {
+                    Some(v) => v,
+                    None => break,
+                };
+                let mut local_estimators = base_estimators.clone();
+                let mut recorder = RecordedCoverageTaker::new();
+                let mut rm = mosdepth_genome_coverage_with_contig_names(
+                    vec![bam_gen],
+                    contigs_and_genomes,
+                    &mut recorder,
+                    print_zero_coverage_genomes,
+                    flag_filters,
+                    &mut local_estimators,
+                    threads_per_worker,
+                );
+                let reads_mapped = rm.pop().expect("Expected 1 ReadsMapped per BAM");
+                let mut res = results_ref.lock().unwrap();
+                res[idx] = Some((recorder, reads_mapped));
+            });
+        }
+    });
+
+    let mut reads_mapped_vector = Vec::with_capacity(num_bams);
+    for slot in results.into_inner().unwrap() {
+        let (recorder, reads_mapped) = slot.expect("Missing parallel BAM result");
+        recorder.replay_into(coverage_taker);
+        reads_mapped_vector.push(reads_mapped);
+    }
+    reads_mapped_vector
+}
+
 pub fn mosdepth_genome_coverage_with_contig_names<
     R: NamedBamReader,
     G: NamedBamReaderGenerator<R>,
@@ -377,6 +471,103 @@ fn print_last_genomes<T: CoverageTaker>(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Parallel multi-BAM variant of `mosdepth_genome_coverage` for `Send` BAM-file generators.
+#[allow(clippy::too_many_arguments)]
+pub fn mosdepth_genome_coverage_parallel<
+    R: NamedBamReader,
+    G: NamedBamReaderGenerator<R> + Send,
+    T: CoverageTaker,
+>(
+    bam_readers: Vec<G>,
+    split_char: u8,
+    coverage_taker: &mut T,
+    print_zero_coverage_genomes: bool,
+    coverage_estimators: &mut Vec<CoverageEstimator>,
+    flag_filters: &FlagFilter,
+    single_genome: bool,
+    threads: u16,
+) -> Vec<ReadsMapped> {
+    let num_bams = bam_readers.len();
+    if num_bams <= 1 || threads <= 1 {
+        return mosdepth_genome_coverage(
+            bam_readers,
+            split_char,
+            coverage_taker,
+            print_zero_coverage_genomes,
+            coverage_estimators,
+            flag_filters,
+            single_genome,
+            threads,
+        );
+    }
+
+    let total_threads = threads as usize;
+    let num_workers = (total_threads / 8).min(num_bams);
+    if num_workers <= 1 {
+        return mosdepth_genome_coverage(
+            bam_readers,
+            split_char,
+            coverage_taker,
+            print_zero_coverage_genomes,
+            coverage_estimators,
+            flag_filters,
+            single_genome,
+            threads,
+        );
+    }
+    let threads_per_worker = (total_threads / num_workers).max(1) as u16;
+    debug!(
+        "Processing {} BAM files in parallel (separator genome mode) with {} workers ({} threads/worker)",
+        num_bams, num_workers, threads_per_worker
+    );
+
+    let queue: std::sync::Mutex<std::collections::VecDeque<(usize, G)>> =
+        std::sync::Mutex::new(bam_readers.into_iter().enumerate().collect());
+    let results: std::sync::Mutex<Vec<Option<(RecordedCoverageTaker, ReadsMapped)>>> =
+        std::sync::Mutex::new((0..num_bams).map(|_| None).collect());
+
+    std::thread::scope(|s| {
+        for _ in 0..num_workers {
+            let queue_ref = &queue;
+            let results_ref = &results;
+            let base_estimators = coverage_estimators.clone();
+            s.spawn(move || loop {
+                let item = {
+                    let mut q = queue_ref.lock().unwrap();
+                    q.pop_front()
+                };
+                let (idx, bam_gen) = match item {
+                    Some(v) => v,
+                    None => break,
+                };
+                let mut local_estimators = base_estimators.clone();
+                let mut recorder = RecordedCoverageTaker::new();
+                let mut rm = mosdepth_genome_coverage(
+                    vec![bam_gen],
+                    split_char,
+                    &mut recorder,
+                    print_zero_coverage_genomes,
+                    &mut local_estimators,
+                    flag_filters,
+                    single_genome,
+                    threads_per_worker,
+                );
+                let reads_mapped = rm.pop().expect("Expected 1 ReadsMapped per BAM");
+                let mut res = results_ref.lock().unwrap();
+                res[idx] = Some((recorder, reads_mapped));
+            });
+        }
+    });
+
+    let mut reads_mapped_vector = Vec::with_capacity(num_bams);
+    for slot in results.into_inner().unwrap() {
+        let (recorder, reads_mapped) = slot.expect("Missing parallel BAM result");
+        recorder.replay_into(coverage_taker);
+        reads_mapped_vector.push(reads_mapped);
+    }
+    reads_mapped_vector
+}
+
 pub fn mosdepth_genome_coverage<
     R: NamedBamReader,
     G: NamedBamReaderGenerator<R>,
@@ -1905,6 +2096,95 @@ mod tests {
                 num_reads: 24
             }),
             reads_mapped
+        );
+    }
+
+    #[test]
+    fn test_parallel_multi_bam_genome_matches_sequential() {
+        let mut geco = GenomesAndContigs::new();
+        let genome1 = geco.establish_genome("genome1".to_string());
+        let genome2 = geco.establish_genome("genome2".to_string());
+        let genome3 = geco.establish_genome("genome3".to_string());
+        let genome4 = geco.establish_genome("genome4".to_string());
+        let genome5 = geco.establish_genome("genome5".to_string());
+        let genome6 = geco.establish_genome("genome6".to_string());
+        geco.insert("genome1~random_sequence_length_11000".to_string(), genome1);
+        geco.insert("genome1~random_sequence_length_11010".to_string(), genome1);
+        geco.insert("genome2~seq1".to_string(), genome2);
+        geco.insert("genome3~random_sequence_length_11001".to_string(), genome3);
+        geco.insert("genome4~random_sequence_length_11002".to_string(), genome4);
+        geco.insert("genome5~seq2".to_string(), genome5);
+        geco.insert("genome6~random_sequence_length_11003".to_string(), genome6);
+
+        let bams = vec![
+            "tests/data/7seqs.reads_for_seq1_and_seq2.bam",
+            "tests/data/7seqs.reads_for_seq1_and_seq2.bam",
+            "tests/data/7seqs.reads_for_seq1_and_seq2.bam",
+        ];
+        let flag_filters = FlagFilter {
+            include_improper_pairs: true,
+            include_secondary: false,
+            include_supplementary: true,
+        };
+        let make_estimators = || {
+            vec![
+                CoverageEstimator::new_estimator_mean(0.1, 0, false),
+                CoverageEstimator::new_estimator_variance(0.1, 0),
+            ]
+        };
+
+        let mut seq_taker = CoverageTakerType::new_cached_single_float_coverage_taker(2);
+        let mut seq_est = make_estimators();
+        let seq_reads = mosdepth_genome_coverage_with_contig_names(
+            generate_named_bam_readers_from_bam_files(bams.clone()),
+            &geco,
+            &mut seq_taker,
+            true,
+            &flag_filters,
+            &mut seq_est,
+            1,
+        );
+
+        // threads = 16 forces num_workers = (16 / 8).min(3) = 2, exercising the parallel path.
+        let mut par_taker = CoverageTakerType::new_cached_single_float_coverage_taker(2);
+        let mut par_est = make_estimators();
+        let par_reads = mosdepth_genome_coverage_with_contig_names_parallel(
+            generate_named_bam_readers_from_bam_files(bams),
+            &geco,
+            &mut par_taker,
+            true,
+            &flag_filters,
+            &mut par_est,
+            16,
+        );
+
+        assert_eq!(seq_reads, par_reads);
+        let seq_file = tempfile::NamedTempFile::new().unwrap();
+        let par_file = tempfile::NamedTempFile::new().unwrap();
+        let mut printer = crate::coverage_printer::CoveragePrinter::DenseCachedCoveragePrinter {
+            entry_type: Some("Genome".to_string()),
+            estimator_headers: Some(vec!["Mean".to_string(), "Variance".to_string()]),
+        };
+        printer.finalise_printing(
+            &mut seq_taker,
+            &mut OutputWriter::generate(Some(seq_file.path().to_str().unwrap())),
+            None,
+            &vec![],
+            None,
+            None,
+        );
+        printer.finalise_printing(
+            &mut par_taker,
+            &mut OutputWriter::generate(Some(par_file.path().to_str().unwrap())),
+            None,
+            &vec![],
+            None,
+            None,
+        );
+        assert_eq!(
+            std::fs::read(seq_file.path()).unwrap(),
+            std::fs::read(par_file.path()).unwrap(),
+            "parallel multi-BAM genome output differed from sequential output"
         );
     }
 }

@@ -167,7 +167,7 @@ fn main() {
                 let genomes_and_contigs_option = parse_all_genome_definitions(m);
 
                 if filter_params.doing_filtering() {
-                    run_genome(
+                    run_genome_parallel(
                         coverm::bam_generator::generate_filtered_bam_readers_from_bam_files(
                             bam_files,
                             filter_params.flag_filters,
@@ -229,7 +229,7 @@ fn main() {
                         }
                     }
                 } else {
-                    run_genome(
+                    run_genome_parallel(
                         coverm::bam_generator::generate_named_bam_readers_from_bam_files(bam_files),
                         m,
                         &mut estimators_and_taker,
@@ -571,7 +571,7 @@ fn main() {
                             filter_params.min_percent_identity_pair,
                             filter_params.min_aligned_percent_pair,
                         );
-                    run_contig(
+                    run_contig_parallel(
                         &mut estimators_and_taker,
                         bam_readers,
                         print_zeros,
@@ -600,7 +600,7 @@ fn main() {
                 } else {
                     let bam_readers =
                         coverm::bam_generator::generate_named_bam_readers_from_bam_files(bam_files);
-                    run_contig(
+                    run_contig_parallel(
                         &mut estimators_and_taker,
                         bam_readers,
                         print_zeros,
@@ -1555,6 +1555,67 @@ fn parse_separator(m: &clap::ArgMatches) -> Option<u8> {
     }
 }
 
+fn run_genome_parallel<
+    R: coverm::bam_generator::NamedBamReader,
+    T: coverm::bam_generator::NamedBamReaderGenerator<R> + Send,
+>(
+    bam_generators: Vec<T>,
+    m: &clap::ArgMatches,
+    estimators_and_taker: &mut EstimatorsAndTaker,
+    separator: Option<u8>,
+    genomes_and_contigs_option: &Option<GenomesAndContigs>,
+    print_stream: &mut OutputWriter,
+) {
+    if m.get_one::<String>("gff").is_some() {
+        return run_genome(
+            bam_generators,
+            m,
+            estimators_and_taker,
+            separator,
+            genomes_and_contigs_option,
+            print_stream,
+        );
+    }
+    let print_zeros = !m.get_flag("no-zeros");
+    let flag_filter = FilterParameters::generate_from_clap(m).flag_filters;
+    let single_genome = m.get_flag("single-genome");
+    let threads = *m.get_one::<u16>("threads").unwrap();
+    let reads_mapped = match separator.is_some() || single_genome {
+        true => coverm::genome::mosdepth_genome_coverage_parallel(
+            bam_generators,
+            separator.unwrap(),
+            &mut estimators_and_taker.taker,
+            print_zeros,
+            &mut estimators_and_taker.estimators,
+            &flag_filter,
+            single_genome,
+            threads,
+        ),
+        false => match genomes_and_contigs_option {
+            Some(gc) => coverm::genome::mosdepth_genome_coverage_with_contig_names_parallel(
+                bam_generators,
+                gc,
+                &mut estimators_and_taker.taker,
+                print_zeros,
+                &flag_filter,
+                &mut estimators_and_taker.estimators,
+                threads,
+            ),
+            None => unreachable!(),
+        },
+    };
+
+    debug!("Finalising printing ..");
+    estimators_and_taker.printer.finalise_printing(
+        &estimators_and_taker.taker,
+        print_stream,
+        Some(&reads_mapped),
+        &estimators_and_taker.columns_to_normalise,
+        estimators_and_taker.rpkm_column,
+        estimators_and_taker.tpm_column,
+    );
+}
+
 fn run_genome<
     R: coverm::bam_generator::NamedBamReader,
     T: coverm::bam_generator::NamedBamReaderGenerator<R>,
@@ -2132,6 +2193,51 @@ fn get_streamed_filtered_bam_readers(
         generator_set.push(to_return);
     }
     generator_set
+}
+
+fn run_contig_parallel<
+    R: coverm::bam_generator::NamedBamReader,
+    T: coverm::bam_generator::NamedBamReaderGenerator<R> + Send,
+>(
+    estimators_and_taker: &mut EstimatorsAndTaker,
+    bam_readers: Vec<T>,
+    print_zeros: bool,
+    flag_filters: FlagFilter,
+    threads: u16,
+    gene_definitions: &Option<coverm::genes::GeneDefinitions>,
+    print_stream: &mut OutputWriter,
+) {
+    let reads_mapped = match gene_definitions {
+        Some(gene_definitions) => coverm::genes::gene_coverage(
+            bam_readers,
+            &mut estimators_and_taker.taker,
+            &mut estimators_and_taker.estimators,
+            gene_definitions,
+            None,
+            print_zeros,
+            &flag_filters,
+            threads,
+        ),
+        None => coverm::contig::contig_coverage_parallel(
+            bam_readers,
+            &mut estimators_and_taker.taker,
+            &mut estimators_and_taker.estimators,
+            print_zeros,
+            &flag_filters,
+            threads,
+        ),
+    };
+
+    debug!("Finalising printing ..");
+
+    estimators_and_taker.printer.finalise_printing(
+        &estimators_and_taker.taker,
+        print_stream,
+        Some(&reads_mapped),
+        &estimators_and_taker.columns_to_normalise,
+        estimators_and_taker.rpkm_column,
+        estimators_and_taker.tpm_column,
+    );
 }
 
 fn run_contig<

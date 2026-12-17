@@ -315,6 +315,68 @@ impl StoitCoverages {
     }
 }
 
+/// Lightweight in-memory recorder of `CoverageTaker` events for a single stoit.
+/// Used by parallel multi-BAM processing so each worker thread can run
+/// independently and replay its results into the real `CoverageTaker` in
+/// deterministic input BAM order.
+#[derive(Default)]
+pub struct RecordedCoverageTaker {
+    stoit_name: Option<String>,
+    entries: Vec<(usize, String, Vec<RecordedCoverageValue>)>,
+}
+
+enum RecordedCoverageValue {
+    Single(f32),
+    Pileup(usize, u64),
+}
+
+impl RecordedCoverageTaker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn replay_into<T: CoverageTaker>(self, target: &mut T) {
+        if let Some(stoit) = self.stoit_name {
+            target.start_stoit(&stoit);
+        }
+        for (entry_id, entry_name, values) in self.entries {
+            target.start_entry(entry_id, &entry_name);
+            for v in values {
+                match v {
+                    RecordedCoverageValue::Single(c) => target.add_single_coverage(c),
+                    RecordedCoverageValue::Pileup(nr, nb) => target.add_coverage_entry(nr, nb),
+                }
+            }
+            target.finish_entry();
+        }
+    }
+}
+
+impl CoverageTaker for RecordedCoverageTaker {
+    fn start_stoit(&mut self, stoit_name: &str) {
+        self.stoit_name = Some(stoit_name.to_string());
+    }
+    fn start_entry(&mut self, entry_order_id: usize, entry_name: &str) {
+        self.entries
+            .push((entry_order_id, entry_name.to_string(), Vec::new()));
+    }
+    fn add_single_coverage(&mut self, coverage: f32) {
+        self.entries
+            .last_mut()
+            .expect("add_single_coverage called before start_entry")
+            .2
+            .push(RecordedCoverageValue::Single(coverage));
+    }
+    fn add_coverage_entry(&mut self, num_reads: usize, num_bases: u64) {
+        self.entries
+            .last_mut()
+            .expect("add_coverage_entry called before start_entry")
+            .2
+            .push(RecordedCoverageValue::Pileup(num_reads, num_bases));
+    }
+    fn finish_entry(&mut self) {}
+}
+
 /// Walks the entries recorded for one stoit in entry order, returning the
 /// coverages for each requested entry, or None if the stoit has no record of
 /// it (i.e. its coverages are all zero). Requested entry indices must be

@@ -9,6 +9,99 @@ use nm;
 use FlagFilter;
 use ReadsMapped;
 
+/// Parallel multi-BAM variant of `contig_coverage` for `Send` BAM-file generators.
+/// Processes multiple BAMs concurrently with a bounded worker pool while replaying
+/// results into `coverage_taker` in exact original BAM order (byte-identical output).
+pub fn contig_coverage_parallel<
+    R: NamedBamReader,
+    G: NamedBamReaderGenerator<R> + Send,
+    T: CoverageTaker,
+>(
+    bam_readers: Vec<G>,
+    coverage_taker: &mut T,
+    coverage_estimators: &mut Vec<CoverageEstimator>,
+    print_zero_coverage_contigs: bool,
+    flag_filters: &FlagFilter,
+    threads: u16,
+) -> Vec<ReadsMapped> {
+    let num_bams = bam_readers.len();
+    if num_bams <= 1 || threads <= 1 {
+        return contig_coverage(
+            bam_readers,
+            coverage_taker,
+            coverage_estimators,
+            print_zero_coverage_contigs,
+            flag_filters,
+            threads,
+        );
+    }
+
+    let total_threads = threads as usize;
+    // A single BAM saturates up to ~8 BGZF threads; only fan out across multiple
+    // BAMs when enough threads are available (>= 16) so each worker still gets
+    // ~8 threads and avoids low-concurrency BGZF stalls and extra buffering RAM.
+    let num_workers = (total_threads / 8).min(num_bams);
+    if num_workers <= 1 {
+        return contig_coverage(
+            bam_readers,
+            coverage_taker,
+            coverage_estimators,
+            print_zero_coverage_contigs,
+            flag_filters,
+            threads,
+        );
+    }
+    let threads_per_worker = (total_threads / num_workers).max(1) as u16;
+    debug!(
+        "Processing {} BAM files in parallel with {} workers ({} threads/worker)",
+        num_bams, num_workers, threads_per_worker
+    );
+
+    let queue: std::sync::Mutex<std::collections::VecDeque<(usize, G)>> =
+        std::sync::Mutex::new(bam_readers.into_iter().enumerate().collect());
+    let results: std::sync::Mutex<Vec<Option<(RecordedCoverageTaker, ReadsMapped)>>> =
+        std::sync::Mutex::new((0..num_bams).map(|_| None).collect());
+
+    std::thread::scope(|s| {
+        for _ in 0..num_workers {
+            let queue_ref = &queue;
+            let results_ref = &results;
+            let base_estimators = coverage_estimators.clone();
+            s.spawn(move || loop {
+                let item = {
+                    let mut q = queue_ref.lock().unwrap();
+                    q.pop_front()
+                };
+                let (idx, bam_gen) = match item {
+                    Some(v) => v,
+                    None => break,
+                };
+                let mut local_estimators = base_estimators.clone();
+                let mut recorder = RecordedCoverageTaker::new();
+                let mut rm = contig_coverage(
+                    vec![bam_gen],
+                    &mut recorder,
+                    &mut local_estimators,
+                    print_zero_coverage_contigs,
+                    flag_filters,
+                    threads_per_worker,
+                );
+                let reads_mapped = rm.pop().expect("Expected 1 ReadsMapped per BAM");
+                let mut res = results_ref.lock().unwrap();
+                res[idx] = Some((recorder, reads_mapped));
+            });
+        }
+    });
+
+    let mut reads_mapped_vector = Vec::with_capacity(num_bams);
+    for slot in results.into_inner().unwrap() {
+        let (recorder, reads_mapped) = slot.expect("Missing parallel BAM result");
+        recorder.replay_into(coverage_taker);
+        reads_mapped_vector.push(reads_mapped);
+    }
+    reads_mapped_vector
+}
+
 pub fn contig_coverage<R: NamedBamReader, G: NamedBamReaderGenerator<R>, T: CoverageTaker>(
     bam_readers: Vec<G>,
     coverage_taker: &mut T,
@@ -567,6 +660,83 @@ mod tests {
             &mut vec![CoverageEstimator::new_estimator_reads_per_base()],
             true,
             false,
+        );
+    }
+
+    #[test]
+    fn test_parallel_multi_bam_matches_sequential() {
+        let bams = vec![
+            "tests/data/7seqs.reads_for_seq1_and_seq2.bam",
+            "tests/data/7seqs.reads_for_seq1_and_seq2.bam",
+            "tests/data/7seqs.reads_for_seq1_and_seq2.bam",
+        ];
+        let flag_filters = FlagFilter {
+            include_improper_pairs: true,
+            include_secondary: false,
+            include_supplementary: true,
+        };
+        let make_estimators = || {
+            vec![
+                CoverageEstimator::new_estimator_mean(0.0, 75, false),
+                CoverageEstimator::new_estimator_variance(0.0, 75),
+                CoverageEstimator::new_estimator_trimmed_mean(0.05, 0.95, 0.0, 75),
+            ]
+        };
+
+        let mut seq_taker = CoverageTakerType::new_cached_single_float_coverage_taker(3);
+        let mut seq_est = make_estimators();
+        let seq_reads = contig_coverage(
+            generate_named_bam_readers_from_bam_files(bams.clone()),
+            &mut seq_taker,
+            &mut seq_est,
+            true,
+            &flag_filters,
+            1,
+        );
+
+        // threads = 16 forces num_workers = (16 / 8).min(3) = 2, exercising the parallel path.
+        let mut par_taker = CoverageTakerType::new_cached_single_float_coverage_taker(3);
+        let mut par_est = make_estimators();
+        let par_reads = contig_coverage_parallel(
+            generate_named_bam_readers_from_bam_files(bams),
+            &mut par_taker,
+            &mut par_est,
+            true,
+            &flag_filters,
+            16,
+        );
+
+        assert_eq!(seq_reads, par_reads);
+        let seq_file = tempfile::NamedTempFile::new().unwrap();
+        let par_file = tempfile::NamedTempFile::new().unwrap();
+        let mut printer = crate::coverage_printer::CoveragePrinter::DenseCachedCoveragePrinter {
+            entry_type: Some("Contig".to_string()),
+            estimator_headers: Some(vec![
+                "Mean".to_string(),
+                "Variance".to_string(),
+                "Trimmed Mean".to_string(),
+            ]),
+        };
+        printer.finalise_printing(
+            &mut seq_taker,
+            &mut OutputWriter::generate(Some(seq_file.path().to_str().unwrap())),
+            None,
+            &vec![],
+            None,
+            None,
+        );
+        printer.finalise_printing(
+            &mut par_taker,
+            &mut OutputWriter::generate(Some(par_file.path().to_str().unwrap())),
+            None,
+            &vec![],
+            None,
+            None,
+        );
+        assert_eq!(
+            std::fs::read(seq_file.path()).unwrap(),
+            std::fs::read(par_file.path()).unwrap(),
+            "parallel multi-BAM contig output differed from sequential output"
         );
     }
 }
