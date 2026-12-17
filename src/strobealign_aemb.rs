@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use crate::bam_generator::{complete_processes, name_stoit};
 use crate::bam_reads::BamReadsToFastq;
 use crate::mapping_parameters::{MappingParameters, ReadFormat};
@@ -7,7 +9,7 @@ use crate::{coverage_printer, coverage_takers::*, OutputWriter};
 use csv;
 
 struct MappingResultStruct {
-    tmpfile: tempfile::NamedTempFile,
+    tmpfile: tempfile::TempPath,
     stoit_name: String,
 }
 
@@ -20,23 +22,33 @@ pub fn strobealign_aemb_coverage(
     coverage_printer: &mut coverage_printer::CoveragePrinter,
     print_stream: &mut OutputWriter,
 ) {
-    let mut commands = vec![];
-    let mut log_files = vec![];
-    // Converters for reads supplied in BAM format, one per command.
-    let mut bam_reads_converters: Vec<Option<BamReadsToFastq>> = vec![];
+    struct AembJob {
+        reference: String,
+        reads_args: String,
+        extra_opts: String,
+        result_path: String,
+        log_path: String,
+        log_file: tempfile::TempPath,
+        bam_reads_converter: Option<BamReadsToFastq>,
+    }
 
+    let mut jobs: Vec<AembJob> = vec![];
     let mut mapping_results: Vec<MappingResultStruct> = vec![];
     for p1 in mapping_parameters {
         for p2 in p1 {
             debug!("Processing mapping parameters: {p2:?}");
+            // Close file descriptors immediately via into_temp_path() so large
+            // multi-sample runs do not exhaust ulimit -n (EMFILE) while queued.
             let mapping_result = tempfile::Builder::new()
                 .prefix("coverm-strobealign-aemb-mapping-result")
                 .tempfile()
-                .unwrap_or_else(|_| panic!("Failed to create strobealign-aemb result tempfile"));
+                .unwrap_or_else(|_| panic!("Failed to create strobealign-aemb result tempfile"))
+                .into_temp_path();
             let mapping_log = tempfile::Builder::new()
                 .prefix("coverm-strobealign-aemb-mapping-log")
                 .tempfile()
-                .unwrap_or_else(|_| panic!("Failed to create strobealign-aemb log tempfile"));
+                .unwrap_or_else(|_| panic!("Failed to create strobealign-aemb log tempfile"))
+                .into_temp_path();
             let bam_reads_converter = match p2.read_format {
                 ReadFormat::SingleBam => Some(BamReadsToFastq::new(p2.read1, false)),
                 ReadFormat::InterleavedBam => Some(BamReadsToFastq::new(p2.read1, true)),
@@ -57,27 +69,27 @@ pub fn strobealign_aemb_coverage(
                 }
                 ReadFormat::Single | ReadFormat::SingleBam => format!("'{}'", read1),
             };
-            let cmd = format!(
-                "strobealign --aemb -t {} '{}' {} > '{}' 2> '{}'{}",
-                threads,
-                p2.reference,
+            let extra_opts = p2
+                .mapping_options
+                .map(|o| format!(" {}", o))
+                .unwrap_or_default();
+            let result_path = mapping_result
+                .to_str()
+                .expect("Failed to get strobealign-aemb result path")
+                .to_string();
+            let log_path = mapping_log
+                .to_str()
+                .expect("Failed to get strobealign-aemb log path")
+                .to_string();
+            jobs.push(AembJob {
+                reference: p2.reference.to_string(),
                 reads_args,
-                mapping_result
-                    .path()
-                    .to_str()
-                    .expect("Failed to get strobealign-aemb result path"),
-                mapping_log
-                    .path()
-                    .to_str()
-                    .expect("Failed to get strobealign-aemb log path"),
-                match &bam_reads_converter {
-                    Some(converter) => format!(" && {}", converter.finish_command()),
-                    None => "".to_string(),
-                },
-            );
-            log_files.push(mapping_log);
-            commands.push(cmd);
-            bam_reads_converters.push(bam_reads_converter);
+                extra_opts,
+                result_path,
+                log_path,
+                log_file: mapping_log,
+                bam_reads_converter,
+            });
             mapping_results.push(MappingResultStruct {
                 tmpfile: mapping_result,
                 stoit_name: name_stoit(p2.reference, p2.read1, true),
@@ -85,10 +97,35 @@ pub fn strobealign_aemb_coverage(
         }
     }
 
-    // Run each command in serial, and complete each process
-    // before starting the next one.
-    for (cmd_string, bam_reads_converter) in commands.into_iter().zip(bam_reads_converters) {
-        if let Some(converter) = bam_reads_converter {
+    // Run strobealign-aemb jobs in parallel with bounded concurrency (capped at 2
+    // concurrent processes so peak live memory stays <= 2x the strobealign reference
+    // index on large coassemblies) while splitting the thread budget across workers.
+    // Output order remains deterministic because `mapping_results` is iterated in
+    // submission order below.
+    let num_jobs = jobs.len();
+    let total_threads = (threads as usize).max(1);
+    let num_workers = if num_jobs <= 1 || total_threads <= 1 {
+        1
+    } else {
+        num_jobs.min((total_threads / 2).max(1)).min(2)
+    };
+    let threads_per_job = (total_threads / num_workers).max(1);
+
+    let run_job = |job: AembJob| {
+        let cmd_string = format!(
+            "strobealign --aemb -t {}{} '{}' {} > '{}' 2> '{}'{}",
+            threads_per_job,
+            job.extra_opts,
+            job.reference,
+            job.reads_args,
+            job.result_path,
+            job.log_path,
+            match &job.bam_reads_converter {
+                Some(converter) => format!(" && {}", converter.finish_command()),
+                None => "".to_string(),
+            },
+        );
+        if let Some(converter) = job.bam_reads_converter {
             converter.start();
         }
         debug!("Queuing cmd_string: {cmd_string}");
@@ -101,9 +138,38 @@ pub fn strobealign_aemb_coverage(
             vec![process],
             vec![cmd_string],
             vec!["strobealign-aemb log file".to_string()],
-            vec![log_files.remove(0)],
+            vec![job.log_file],
             None,
         );
+    };
+
+    if num_workers == 1 {
+        for job in jobs {
+            run_job(job);
+        }
+    } else {
+        info!(
+            "Running {} strobealign-aemb jobs in parallel with {} concurrent processes ({} threads/process; peak RAM ~{}x reference index)",
+            num_jobs, num_workers, threads_per_job, num_workers
+        );
+        let queue: std::sync::Mutex<VecDeque<AembJob>> =
+            std::sync::Mutex::new(jobs.into_iter().collect());
+        std::thread::scope(|s| {
+            for _ in 0..num_workers {
+                let queue_ref = &queue;
+                let run_ref = &run_job;
+                s.spawn(move || loop {
+                    let next_job = {
+                        let mut q = queue_ref.lock().unwrap();
+                        q.pop_front()
+                    };
+                    match next_job {
+                        Some(job) => run_ref(job),
+                        None => break,
+                    }
+                });
+            }
+        });
     }
 
     // Read the mapping results and pass them to the coverage taker
@@ -111,7 +177,7 @@ pub fn strobealign_aemb_coverage(
         debug!("Starting stoid {}", mapping_result_tempfile.stoit_name);
         coverage_taker.start_stoit(&mapping_result_tempfile.stoit_name);
         // Read the TSV format
-        let file = std::fs::File::open(mapping_result_tempfile.tmpfile.path())
+        let file = std::fs::File::open(&mapping_result_tempfile.tmpfile)
             .expect("Failed to open strobealign-aemb mapping result");
         let mut rdr = csv::ReaderBuilder::new()
             .delimiter(b'\t')
