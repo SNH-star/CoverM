@@ -50,6 +50,10 @@ impl GeneDefinitions {
             let line =
                 line_result.unwrap_or_else(|e| panic!("Failed to read GFF file {}: {}", path, e));
             let trimmed = line.trim_end();
+            // Stop at embedded FASTA section (standard in GFF3 files from Prokka/Bakta).
+            if trimmed == "##FASTA" {
+                break;
+            }
             // Skip comments, directives (e.g. "##gff-version 3") and blank lines.
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
