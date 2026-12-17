@@ -227,18 +227,11 @@ impl CoverageEstimator {
         unobserved_contig_lengths: &[u64],
         contig_end_exclusion: u64,
     ) -> u64 {
-        let unobserved_not_excluded = unobserved_contig_lengths
+        let e = 2 * contig_end_exclusion;
+        unobserved_contig_lengths
             .iter()
-            .map(|l| {
-                let e = &(2 * contig_end_exclusion);
-                if l < e {
-                    *l
-                } else {
-                    l - e
-                }
-            })
-            .sum();
-        unobserved_not_excluded
+            .map(|&l| if l <= e { 0 } else { l - e })
+            .sum()
     }
 }
 
@@ -303,7 +296,7 @@ impl MosdepthGenomeCoverageEstimator for CoverageEstimator {
                 ref mut num_mapped_reads,
                 ..
             } => {
-                *counts = vec![];
+                counts.clear();
                 *observed_contig_length = 0;
                 *num_covered_bases = 0;
                 *num_mapped_reads = 0;
@@ -381,10 +374,12 @@ impl MosdepthGenomeCoverageEstimator for CoverageEstimator {
                 ..
             } => {
                 *num_mapped_reads += num_mapped_reads_in_contig;
-                *total_mismatches += total_mismatches_in_contig;
                 let len = ups_and_downs.len();
                 match *contig_end_exclusion * 2 < len as u64 {
-                    true => *total_bases += len as u64 - 2 * *contig_end_exclusion,
+                    true => {
+                        *total_bases += len as u64 - 2 * *contig_end_exclusion;
+                        *total_mismatches += total_mismatches_in_contig;
+                    }
                     false => {
                         debug!("Contig too short - less than twice the contig-end-exclusion");
                         return; //contig is all ends, too short
@@ -393,14 +388,15 @@ impl MosdepthGenomeCoverageEstimator for CoverageEstimator {
                 let mut cumulative_sum: i32 = 0;
                 let start_from = *contig_end_exclusion as usize;
                 let end_at = len - *contig_end_exclusion as usize - 1;
-                for (i, current) in ups_and_downs.iter().enumerate() {
+                for &current in &ups_and_downs[..start_from] {
                     cumulative_sum += current;
-                    if i >= start_from && i <= end_at {
-                        if cumulative_sum > 0 {
-                            *num_covered_bases += 1
-                        }
-                        *total_count += cumulative_sum as u64;
+                }
+                for &current in &ups_and_downs[start_from..=end_at] {
+                    cumulative_sum += current;
+                    if cumulative_sum > 0 {
+                        *num_covered_bases += 1
                     }
+                    *total_count += cumulative_sum as u64;
                 }
                 debug!(
                     "After adding contig, have total_count {total_count}, total_bases {total_bases}, \
@@ -431,7 +427,7 @@ impl MosdepthGenomeCoverageEstimator for CoverageEstimator {
                 contig_end_exclusion,
                 ..
             } => {
-                *num_mapped_reads = num_mapped_reads_in_contig;
+                *num_mapped_reads += num_mapped_reads_in_contig;
                 let len1 = ups_and_downs.len();
                 match *contig_end_exclusion * 2 < len1 as u64 {
                     true => {
@@ -448,20 +444,19 @@ impl MosdepthGenomeCoverageEstimator for CoverageEstimator {
                 let start_from = *contig_end_exclusion as usize;
                 let end_at = len1 - *contig_end_exclusion as usize - 1;
                 debug!("ups and downs {ups_and_downs:?}");
-                for (i, current) in ups_and_downs.iter().enumerate() {
-                    if *current != 0 {
-                        debug!("At i {i}, cumulative sum {cumulative_sum} and current {current}");
-                    }
+                for &current in &ups_and_downs[..start_from] {
                     cumulative_sum += current;
-                    if i >= start_from && i <= end_at {
-                        if cumulative_sum > 0 {
-                            *num_covered_bases += 1
-                        }
-                        if counts.len() <= cumulative_sum as usize {
-                            (*counts).resize(cumulative_sum as usize + 1, 0);
-                        }
-                        (*counts)[cumulative_sum as usize] += 1
+                }
+                for &current in &ups_and_downs[start_from..=end_at] {
+                    cumulative_sum += current;
+                    if cumulative_sum > 0 {
+                        *num_covered_bases += 1
                     }
+                    let depth = cumulative_sum as usize;
+                    if counts.len() <= depth {
+                        counts.resize(depth + 1, 0);
+                    }
+                    counts[depth] += 1;
                 }
             }
             CoverageEstimator::CoverageFractionGenomeCoverageEstimator {
@@ -556,7 +551,7 @@ impl MosdepthGenomeCoverageEstimator for CoverageEstimator {
                     0.0
                 } else {
                     let calculated_coverage = match exclude_mismatches {
-                        true => (*total_count - *total_mismatches) as f32,
+                        true => total_count.saturating_sub(*total_mismatches) as f32,
                         false => *total_count as f32,
                     } / final_total_bases as f32;
                     debug!("Found mean coverage {calculated_coverage}");
@@ -589,58 +584,28 @@ impl MosdepthGenomeCoverageEstimator for CoverageEstimator {
                             0.0
                         } else {
                             let min_index: usize = (*min * total_bases as f32).floor() as usize;
-                            let max_index: usize = (*max * total_bases as f32).ceil() as usize;
-                            if *num_covered_bases == 0 {
+                            let max_index: usize =
+                                ((*max * total_bases as f32).ceil() as usize).min(total_bases as usize);
+                            if *num_covered_bases == 0 || max_index <= min_index {
                                 return 0.0;
                             }
                             counts[0] += unobserved_contig_length;
 
-                            let mut num_accounted_for: usize = 0;
-                            let mut total: usize = 0;
-                            let mut started = false;
-                            for (i, num_covered) in counts.iter().enumerate() {
-                                num_accounted_for += *num_covered as usize;
-                                debug!(
-                                    "start: i {i}, num_accounted_for {num_accounted_for}, total {total}, min {min_index}, max {max_index}"
-                                );
-                                if num_accounted_for >= min_index {
-                                    debug!("inside");
-                                    if started {
-                                        if num_accounted_for > max_index {
-                                            debug!(
-                                                "num_accounted_for {}, *num_covered {}",
-                                                num_accounted_for, *num_covered
-                                            );
-                                            let num_excess =
-                                                num_accounted_for - *num_covered as usize;
-                                            let num_wanted = match max_index >= num_excess {
-                                                true => max_index - num_excess + 1,
-                                                false => 0,
-                                            };
-                                            debug!("num wanted1: {num_wanted}");
-                                            total += num_wanted * i;
-                                            break;
-                                        } else {
-                                            total += *num_covered as usize * i;
-                                        }
-                                    } else if num_accounted_for > max_index {
-                                        // all coverages are the same in the trimmed set
-                                        total = (max_index - min_index + 1) * i;
-                                        started = true
-                                    } else if num_accounted_for < min_index {
-                                        debug!("too few on first")
-                                    } else {
-                                        let num_wanted = num_accounted_for - min_index + 1;
-                                        debug!("num wanted2: {num_wanted}");
-                                        total = num_wanted * i;
-                                        started = true;
-                                    }
+                            let mut prev: usize = 0;
+                            let mut total: u128 = 0;
+                            for (depth, &num_covered) in counts.iter().enumerate() {
+                                let next = prev + num_covered as usize;
+                                let lo = prev.max(min_index);
+                                let hi = next.min(max_index);
+                                if hi > lo {
+                                    total += (hi - lo) as u128 * depth as u128;
                                 }
-                                debug!(
-                                    "end i {i}, num_accounted_for {num_accounted_for}, total {total}"
-                                );
+                                prev = next;
+                                if prev >= max_index {
+                                    break;
+                                }
                             }
-                            total as f32 / (max_index - min_index) as f32
+                            (total as f64 / (max_index - min_index) as f64) as f32
                         }
                     }
                 }
@@ -793,20 +758,26 @@ impl MosdepthGenomeCoverageEstimator for CoverageEstimator {
                             while counts[k] == 0 {
                                 k += 1;
                             }
-                            let mut ex = 0;
-                            let mut ex2 = 0;
+                            // Use u128 to prevent ex * ex overflow on high-coverage / large genomes
+                            // while preserving exact f32 output compatibility.
+                            let mut ex: u128 = 0;
+                            let mut ex2: u128 = 0;
                             for (x, num_covered) in counts.iter().enumerate() {
                                 if *num_covered == 0 {
                                     continue;
                                 }
-                                let nc = *num_covered as usize;
-                                ex += (x - k) * nc;
-                                ex2 += (x - k) * (x - k) * nc;
+                                let nc = *num_covered as u128;
+                                let dx = (x - k) as u128;
+                                ex += dx * nc;
+                                ex2 += dx * dx * nc;
                             }
                             // Return sample variance not population variance since
-                            // almost all MAGs are incomplete.
-                            (ex2 as f32 - (ex * ex) as f32 / total_bases as f32)
-                                / (total_bases - 1) as f32
+                            // almost all MAGs are incomplete. Compute in f64 to avoid
+                            // f32 catastrophic cancellation on large high-coverage MAGs.
+                            let n = total_bases as f64;
+                            let ex_f = ex as f64;
+                            let num = (ex2 as f64 - (ex_f * ex_f) / n).max(0.0);
+                            (num / (total_bases - 1) as f64) as f32
                         }
                     }
                 }
@@ -1057,6 +1028,426 @@ impl MosdepthGenomeCoverageEstimator for CoverageEstimator {
             CoverageEstimator::StrobealignAembEstimator { .. } => {
                 panic!("Strobealign AEMB does not calculate number of mapped reads")
             }
+        }
+    }
+}
+
+impl CoverageEstimator {
+    pub fn add_contig_to_estimators(
+        estimators: &mut [CoverageEstimator],
+        ups_and_downs: &[i32],
+        num_mapped_reads_in_contig: u64,
+        total_mismatches_in_contig: u64,
+        sum_identity_in_contig: f64,
+    ) {
+        const MAX_FUSED: usize = 16;
+        if estimators.len() <= 1 || estimators.len() > MAX_FUSED {
+            for estimator in estimators.iter_mut() {
+                estimator.add_contig(
+                    ups_and_downs,
+                    num_mapped_reads_in_contig,
+                    total_mismatches_in_contig,
+                    sum_identity_in_contig,
+                );
+            }
+            return;
+        }
+
+        let len = ups_and_downs.len();
+        let len_u64 = len as u64;
+
+        let mut primary_excl: Option<u64> = None;
+        let mut need_full_covered = false;
+        let mut need_excl_scan = false;
+        let mut histogram_indices = [0usize; MAX_FUSED];
+        let mut num_histograms = 0usize;
+        let mut fallback_mask: u16 = 0;
+
+        for (idx, est) in estimators.iter().enumerate() {
+            match est {
+                CoverageEstimator::MeanGenomeCoverageEstimator {
+                    contig_end_exclusion,
+                    ..
+                } => {
+                    let excl = *contig_end_exclusion;
+                    match primary_excl {
+                        None => {
+                            primary_excl = Some(excl);
+                            need_excl_scan = true;
+                        }
+                        Some(pe) if pe == excl => {
+                            need_excl_scan = true;
+                        }
+                        Some(_) => {
+                            fallback_mask |= 1u16 << idx;
+                        }
+                    }
+                }
+                CoverageEstimator::TrimmedMeanGenomeCoverageEstimator {
+                    contig_end_exclusion,
+                    ..
+                }
+                | CoverageEstimator::PileupCountsGenomeCoverageEstimator {
+                    contig_end_exclusion,
+                    ..
+                }
+                | CoverageEstimator::VarianceGenomeCoverageEstimator {
+                    contig_end_exclusion,
+                    ..
+                } => {
+                    let excl = *contig_end_exclusion;
+                    match primary_excl {
+                        None => {
+                            primary_excl = Some(excl);
+                            need_excl_scan = true;
+                            histogram_indices[num_histograms] = idx;
+                            num_histograms += 1;
+                        }
+                        Some(pe) if pe == excl => {
+                            need_excl_scan = true;
+                            histogram_indices[num_histograms] = idx;
+                            num_histograms += 1;
+                        }
+                        Some(_) => {
+                            fallback_mask |= 1u16 << idx;
+                        }
+                    }
+                }
+                CoverageEstimator::CoverageFractionGenomeCoverageEstimator { .. }
+                | CoverageEstimator::NumCoveredBasesCoverageEstimator { .. }
+                | CoverageEstimator::RPKMCoverageEstimator { .. }
+                | CoverageEstimator::TPMCoverageEstimator { .. } => {
+                    need_full_covered = true;
+                }
+                CoverageEstimator::ReferenceLengthCalculator { .. }
+                | CoverageEstimator::ReadsPerBaseCalculator { .. }
+                | CoverageEstimator::ReadCountCalculator { .. }
+                | CoverageEstimator::AverageIdentityEstimator { .. } => {}
+                CoverageEstimator::StrobealignAembEstimator { .. } => unreachable!(),
+            }
+        }
+
+        let excl_valid = primary_excl.map_or(false, |e| e * 2 < len_u64);
+        let mut full_covered_bases: u64 = 0;
+        let mut excl_covered_bases: u64 = 0;
+        let mut excl_total_count: u64 = 0;
+
+        if need_excl_scan && excl_valid {
+            let excl = primary_excl.unwrap() as usize;
+            let start_from = excl;
+            let end_at = len - excl - 1;
+            let mut cumulative_sum: i32 = 0;
+
+            if need_full_covered {
+                for &current in &ups_and_downs[..start_from] {
+                    cumulative_sum += current;
+                    if cumulative_sum > 0 {
+                        full_covered_bases += 1;
+                    }
+                }
+            } else {
+                for &current in &ups_and_downs[..start_from] {
+                    cumulative_sum += current;
+                }
+            }
+
+            let hists = &histogram_indices[..num_histograms];
+            match hists {
+                [] => {
+                    for &current in &ups_and_downs[start_from..=end_at] {
+                        cumulative_sum += current;
+                        if cumulative_sum > 0 {
+                            excl_covered_bases += 1;
+                        }
+                        excl_total_count += cumulative_sum as u64;
+                    }
+                }
+                &[hist_idx] => {
+                    let counts = match &mut estimators[hist_idx] {
+                        CoverageEstimator::TrimmedMeanGenomeCoverageEstimator {
+                            counts, ..
+                        }
+                        | CoverageEstimator::PileupCountsGenomeCoverageEstimator {
+                            counts, ..
+                        }
+                        | CoverageEstimator::VarianceGenomeCoverageEstimator { counts, .. } => {
+                            counts
+                        }
+                        _ => unreachable!(),
+                    };
+                    for &current in &ups_and_downs[start_from..=end_at] {
+                        cumulative_sum += current;
+                        if cumulative_sum > 0 {
+                            excl_covered_bases += 1;
+                        }
+                        excl_total_count += cumulative_sum as u64;
+                        let depth = cumulative_sum as usize;
+                        if counts.len() <= depth {
+                            counts.resize(depth + 1, 0);
+                        }
+                        counts[depth] += 1;
+                    }
+                }
+                _ => {
+                    for &current in &ups_and_downs[start_from..=end_at] {
+                        cumulative_sum += current;
+                        if cumulative_sum > 0 {
+                            excl_covered_bases += 1;
+                        }
+                        excl_total_count += cumulative_sum as u64;
+                        let depth = cumulative_sum as usize;
+                        for &hist_idx in hists {
+                            let counts = match &mut estimators[hist_idx] {
+                                CoverageEstimator::TrimmedMeanGenomeCoverageEstimator {
+                                    counts,
+                                    ..
+                                }
+                                | CoverageEstimator::PileupCountsGenomeCoverageEstimator {
+                                    counts,
+                                    ..
+                                }
+                                | CoverageEstimator::VarianceGenomeCoverageEstimator {
+                                    counts,
+                                    ..
+                                } => counts,
+                                _ => unreachable!(),
+                            };
+                            if counts.len() <= depth {
+                                counts.resize(depth + 1, 0);
+                            }
+                            counts[depth] += 1;
+                        }
+                    }
+                }
+            }
+
+            if need_full_covered {
+                full_covered_bases += excl_covered_bases;
+                for &current in &ups_and_downs[end_at + 1..] {
+                    cumulative_sum += current;
+                    if cumulative_sum > 0 {
+                        full_covered_bases += 1;
+                    }
+                }
+            }
+        } else if need_full_covered {
+            let mut cumulative_sum: i32 = 0;
+            for &current in ups_and_downs.iter() {
+                cumulative_sum += current;
+                if cumulative_sum > 0 {
+                    full_covered_bases += 1;
+                }
+            }
+        }
+
+        let excl_bases = if excl_valid {
+            len_u64 - 2 * primary_excl.unwrap()
+        } else {
+            0
+        };
+        for (idx, est) in estimators.iter_mut().enumerate() {
+            if (fallback_mask & (1u16 << idx)) != 0 {
+                est.add_contig(
+                    ups_and_downs,
+                    num_mapped_reads_in_contig,
+                    total_mismatches_in_contig,
+                    sum_identity_in_contig,
+                );
+                continue;
+            }
+            match est {
+                CoverageEstimator::MeanGenomeCoverageEstimator {
+                    total_count,
+                    total_bases,
+                    num_covered_bases,
+                    num_mapped_reads,
+                    total_mismatches,
+                    ..
+                } => {
+                    *num_mapped_reads += num_mapped_reads_in_contig;
+                    if excl_valid {
+                        *total_bases += excl_bases;
+                        *total_mismatches += total_mismatches_in_contig;
+                        *num_covered_bases += excl_covered_bases;
+                        *total_count += excl_total_count;
+                    }
+                }
+                CoverageEstimator::TrimmedMeanGenomeCoverageEstimator {
+                    observed_contig_length,
+                    num_covered_bases,
+                    num_mapped_reads,
+                    ..
+                }
+                | CoverageEstimator::PileupCountsGenomeCoverageEstimator {
+                    observed_contig_length,
+                    num_covered_bases,
+                    num_mapped_reads,
+                    ..
+                }
+                | CoverageEstimator::VarianceGenomeCoverageEstimator {
+                    observed_contig_length,
+                    num_covered_bases,
+                    num_mapped_reads,
+                    ..
+                } => {
+                    *num_mapped_reads += num_mapped_reads_in_contig;
+                    if excl_valid {
+                        *observed_contig_length += excl_bases;
+                        *num_covered_bases += excl_covered_bases;
+                    }
+                }
+                CoverageEstimator::CoverageFractionGenomeCoverageEstimator {
+                    total_bases,
+                    num_covered_bases,
+                    num_mapped_reads,
+                    ..
+                }
+                | CoverageEstimator::NumCoveredBasesCoverageEstimator {
+                    total_bases,
+                    num_covered_bases,
+                    num_mapped_reads,
+                    ..
+                }
+                | CoverageEstimator::RPKMCoverageEstimator {
+                    total_bases,
+                    num_covered_bases,
+                    num_mapped_reads,
+                    ..
+                }
+                | CoverageEstimator::TPMCoverageEstimator {
+                    total_bases,
+                    num_covered_bases,
+                    num_mapped_reads,
+                    ..
+                } => {
+                    *num_mapped_reads += num_mapped_reads_in_contig;
+                    *total_bases += len_u64;
+                    *num_covered_bases += full_covered_bases;
+                }
+                CoverageEstimator::ReferenceLengthCalculator {
+                    observed_contig_length,
+                    num_mapped_reads,
+                }
+                | CoverageEstimator::ReadsPerBaseCalculator {
+                    observed_contig_length,
+                    num_mapped_reads,
+                } => {
+                    *observed_contig_length += len_u64;
+                    *num_mapped_reads += num_mapped_reads_in_contig;
+                }
+                CoverageEstimator::ReadCountCalculator { num_mapped_reads } => {
+                    *num_mapped_reads += num_mapped_reads_in_contig;
+                }
+                CoverageEstimator::AverageIdentityEstimator {
+                    sum_identity,
+                    num_reads,
+                } => {
+                    *num_reads += num_mapped_reads_in_contig;
+                    *sum_identity += sum_identity_in_contig;
+                }
+                CoverageEstimator::StrobealignAembEstimator { .. } => unreachable!(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_trimmed_mean_uniform_exact() {
+        let mut est = CoverageEstimator::new_estimator_trimmed_mean(0.05, 0.95, 0.0, 0);
+        let mut ud = vec![0i32; 100];
+        ud[0] = 10;
+        est.add_contig(&ud, 10, 0, 0.0);
+        let cov = est.calculate_coverage(&[]);
+        assert_eq!(cov, 10.0);
+    }
+
+    #[test]
+    fn test_variance_large_high_coverage_no_cancellation() {
+        let mut est = CoverageEstimator::new_estimator_variance(0.0, 0);
+        // Half at 100x, half at 102x across 2_000_000 bases -> exact variance is ~1.0
+        let mut ud = vec![0i32; 2_000_000];
+        ud[0] = 100;
+        ud[1_000_000] = 2;
+        est.add_contig(&ud, 1000, 0, 0.0);
+        let var = est.calculate_coverage(&[]);
+        assert!(
+            (var - 1.0).abs() < 1e-4,
+            "expected variance ~1.0, got {}",
+            var
+        );
+    }
+
+    #[test]
+    fn test_exclude_mismatches_short_contig_no_underflow() {
+        let mut est = CoverageEstimator::new_estimator_mean(0.0, 75, true);
+        // Short contig (len 100 <= 2 * 75) with mismatches must not leak into total_mismatches
+        let short_ud = vec![0i32; 100];
+        est.add_contig(&short_ud, 5, 500, 0.0);
+        // Normal contig with 10x coverage and 0 mismatches
+        let mut normal_ud = vec![0i32; 250];
+        normal_ud[0] = 10;
+        est.add_contig(&normal_ud, 10, 0, 0.0);
+        let cov = est.calculate_coverage(&[]);
+        assert_eq!(cov, 10.0);
+    }
+
+    #[test]
+    fn test_unobserved_short_contig_consistent_with_observed() {
+        // Contig shorter than 2 * 75 contributes 0 bases whether observed or unobserved
+        let mut est = CoverageEstimator::new_estimator_mean(0.0, 75, false);
+        let mut normal_ud = vec![0i32; 250];
+        normal_ud[0] = 10;
+        est.add_contig(&normal_ud, 10, 0, 0.0);
+        let cov = est.calculate_coverage(&[100, 150]);
+        assert_eq!(cov, 10.0);
+    }
+
+    #[test]
+    fn test_fused_add_contig_matches_sequential() {
+        let build_estimators = || {
+            vec![
+                CoverageEstimator::new_estimator_mean(0.0, 75, false),
+                CoverageEstimator::new_estimator_trimmed_mean(0.05, 0.95, 0.0, 75),
+                CoverageEstimator::new_estimator_variance(0.0, 75),
+                CoverageEstimator::new_estimator_covered_fraction(0.0),
+                CoverageEstimator::new_estimator_covered_bases(0.0),
+                CoverageEstimator::new_estimator_read_count(),
+                CoverageEstimator::new_estimator_length(),
+                // Differing contig_end_exclusion to exercise fallback path
+                CoverageEstimator::new_estimator_mean(0.0, 10, true),
+            ]
+        };
+
+        let mut fused = build_estimators();
+        let mut seq = build_estimators();
+
+        // Contig 1: normal length with varying depth across ends and middle
+        let mut ud1 = vec![0i32; 400];
+        ud1[10] += 5;
+        ud1[100] += 7;
+        ud1[200] -= 3;
+        ud1[350] -= 9;
+
+        // Contig 2: short contig (< 2 * 75, >= 2 * 10)
+        let mut ud2 = vec![0i32; 120];
+        ud2[5] += 4;
+        ud2[100] -= 4;
+
+        for (ud, reads, mm, id) in [(&ud1, 25u64, 3u64, 24.5f64), (&ud2, 8u64, 1u64, 7.8f64)] {
+            CoverageEstimator::add_contig_to_estimators(&mut fused, ud, reads, mm, id);
+            for est in seq.iter_mut() {
+                est.add_contig(ud, reads, mm, id);
+            }
+        }
+
+        for (i, (f, s)) in fused.iter_mut().zip(seq.iter_mut()).enumerate() {
+            let fc = f.calculate_coverage(&[50]);
+            let sc = s.calculate_coverage(&[50]);
+            assert_eq!(fc.to_bits(), sc.to_bits(), "estimator {} mismatch: {} vs {}", i, fc, sc);
         }
     }
 }

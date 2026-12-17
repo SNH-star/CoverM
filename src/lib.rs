@@ -80,10 +80,11 @@ impl FlagFilter {
 }
 
 pub struct OutputWriter {
-    // Buffered: output is written in many small pieces (one per field), and an
-    // unbuffered File turns each into a write syscall. Flushed, with errors
-    // checked, by CoveragePrinter::finalise_printing.
+    // Buffered for both files and stdout: output is written in many small pieces
+    // (one per field), and an unbuffered writer turns each into a write syscall.
+    // Flushed, with errors checked, by CoveragePrinter::finalise_printing.
     pub output_file: Option<Arc<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>>,
+    stdout_buf: Option<Arc<std::sync::Mutex<std::io::BufWriter<std::io::Stdout>>>>,
 }
 
 impl OutputWriter {
@@ -93,22 +94,36 @@ impl OutputWriter {
             Some(file_path) => {
                 if file_path == "-" {
                     info!("Outputing to STDOUT");
-                    OutputWriter { output_file: None }
+                    OutputWriter {
+                        output_file: None,
+                        stdout_buf: Some(Arc::new(std::sync::Mutex::new(
+                            std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout()),
+                        ))),
+                    }
                 } else {
                     let path = std::path::Path::new(&file_path);
                     info!("Writing output to file: {file_path}");
                     OutputWriter {
                         output_file: Some(Arc::new(std::sync::Mutex::new(
-                            std::io::BufWriter::new(std::fs::File::create(path).unwrap_or_else(
-                                |_| panic!("Failed to create output file: {}", file_path),
-                            )),
+                            std::io::BufWriter::with_capacity(
+                                64 * 1024,
+                                std::fs::File::create(path).unwrap_or_else(|_| {
+                                    panic!("Failed to create output file: {}", file_path)
+                                }),
+                            ),
                         ))),
+                        stdout_buf: None,
                     }
                 }
             }
             None => {
                 debug!("Outputing to STDOUT");
-                OutputWriter { output_file: None }
+                OutputWriter {
+                    output_file: None,
+                    stdout_buf: Some(Arc::new(std::sync::Mutex::new(
+                        std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout()),
+                    ))),
+                }
             }
         }
     }
@@ -117,14 +132,20 @@ impl OutputWriter {
 impl std::io::Write for OutputWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match &mut self.output_file {
-            None => std::io::stdout().write(buf),
             Some(f) => f.lock().expect("failed to unlock output file").write(buf),
+            None => match &mut self.stdout_buf {
+                Some(s) => s.lock().expect("failed to unlock stdout buffer").write(buf),
+                None => std::io::stdout().write(buf),
+            },
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match &mut self.output_file {
-            None => std::io::stdout().flush(),
             Some(f) => f.lock().expect("failed to unlock output file").flush(),
+            None => match &mut self.stdout_buf {
+                Some(s) => s.lock().expect("failed to unlock stdout buffer").flush(),
+                None => std::io::stdout().flush(),
+            },
         }
     }
 }
@@ -133,8 +154,78 @@ impl Clone for OutputWriter {
     fn clone(&self) -> OutputWriter {
         OutputWriter {
             output_file: self.output_file.as_ref().cloned(),
+            stdout_buf: self.stdout_buf.as_ref().cloned(),
         }
     }
+}
+
+/// Returns true if any estimator in `estimators` uses per-read NM edit distance
+/// (either `MeanGenomeCoverageEstimator { exclude_mismatches: true, .. }` or
+/// `AverageIdentityEstimator`). Skipping `nm(&record)` when false avoids an
+/// FFI aux-tag linear scan on every mapped read.
+pub(crate) fn estimators_need_nm(
+    estimators: &[mosdepth_genome_coverage_estimators::CoverageEstimator],
+) -> bool {
+    estimators.iter().any(|e| {
+        matches!(
+            e,
+            mosdepth_genome_coverage_estimators::CoverageEstimator::MeanGenomeCoverageEstimator {
+                exclude_mismatches: true,
+                ..
+            } | mosdepth_genome_coverage_estimators::CoverageEstimator::AverageIdentityEstimator { .. }
+        )
+    })
+}
+
+/// Zero-allocation CIGAR traversal directly over htslib's packed `u32` CIGAR
+/// array (`op = c & 0xF`, `len = c >> 4`). Updates `ups_and_downs` delta array
+/// and returns `(aligned_len, indels)` matching `Cigar` enum traversal identically.
+#[inline]
+pub(crate) fn apply_raw_cigar(
+    raw_cigar: &[u32],
+    start_pos: usize,
+    ups_and_downs: &mut [i32],
+) -> (u64, u64) {
+    let mut cursor = start_pos;
+    let mut aligned_len: u64 = 0;
+    let mut indels: u64 = 0;
+    let contig_len = ups_and_downs.len();
+    for &c in raw_cigar {
+        let op = c & 0xF;
+        let len = (c >> 4) as usize;
+        match op {
+            // 0 = M, 7 = '=', 8 = X
+            0 | 7 | 8 => {
+                if cursor < contig_len {
+                    ups_and_downs[cursor] += 1;
+                }
+                let final_pos = cursor + len;
+                if final_pos < contig_len {
+                    ups_and_downs[final_pos] -= 1;
+                }
+                cursor = final_pos;
+                aligned_len += len as u64;
+            }
+            // 2 = D
+            2 => {
+                cursor += len;
+                indels += len as u64;
+                aligned_len += len as u64;
+            }
+            // 3 = N (RefSkip)
+            3 => {
+                cursor += len;
+            }
+            // 1 = I
+            1 => {
+                indels += len as u64;
+                aligned_len += len as u64;
+            }
+            // 4 = S, 5 = H, 6 = P
+            _ => {}
+        }
+    }
+    (aligned_len, indels)
 }
 
 // Verbose to do this many times throughout the code so making a function to
@@ -145,6 +236,9 @@ fn nm(record: &rust_htslib::bam::Record) -> u64 {
             rust_htslib::bam::record::Aux::U8(v) => v as u64,
             rust_htslib::bam::record::Aux::U16(v) => v as u64,
             rust_htslib::bam::record::Aux::U32(v) => v as u64,
+            rust_htslib::bam::record::Aux::I8(v) => v.max(0) as u64,
+            rust_htslib::bam::record::Aux::I16(v) => v.max(0) as u64,
+            rust_htslib::bam::record::Aux::I32(v) => v.max(0) as u64,
             _ => panic!(
                 "Unexpected data type of NM aux tag, found {:?} from record {:?}",
                 value, record
@@ -163,15 +257,15 @@ fn nm(record: &rust_htslib::bam::Record) -> u64 {
 
 fn aux_as(record: &rust_htslib::bam::Record) -> i64 {
     match record.aux("AS".as_bytes()) {
-        Ok(value) => {
-            if let rust_htslib::bam::record::Aux::U8(v) = value {
-                v as i64
-            } else if let rust_htslib::bam::record::Aux::U16(v) = value {
-                v as i64
-            } else {
-                panic!("Unexpected data type of AS aux tag, found {:?}", value)
-            }
-        }
+        Ok(value) => match value {
+            rust_htslib::bam::record::Aux::U8(v) => v as i64,
+            rust_htslib::bam::record::Aux::U16(v) => v as i64,
+            rust_htslib::bam::record::Aux::U32(v) => v as i64,
+            rust_htslib::bam::record::Aux::I8(v) => v as i64,
+            rust_htslib::bam::record::Aux::I16(v) => v as i64,
+            rust_htslib::bam::record::Aux::I32(v) => v as i64,
+            _ => panic!("Unexpected data type of AS aux tag, found {:?}", value),
+        },
         Err(e) => {
             panic!(
                 "Mapping record encountered that does not have an 'AS' \

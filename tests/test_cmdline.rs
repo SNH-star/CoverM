@@ -1707,14 +1707,14 @@ genome6	0",
 7seqs.fna/reads_for_seq1_and_seq2.1.fq.gz	genome2	53.16792	1.4117647	1.3049262
 7seqs.fna/reads_for_seq1_and_seq2.1.fq.gz	genome3	0	0	0
 7seqs.fna/reads_for_seq1_and_seq2.1.fq.gz	genome4	0	0	0
-7seqs.fna/reads_for_seq1_and_seq2.1.fq.gz	genome5	46.832077	1.2435294	0.6862065
+7seqs.fna/reads_for_seq1_and_seq2.1.fq.gz	genome5	46.832077	1.2435294	0.68620664
 7seqs.fna/reads_for_seq1_and_seq2.1.fq.gz	genome6	0	0	0
 7seqs.fna/reads_for_seq1_and_seq2.fna	unmapped	0	NA	NA
 7seqs.fna/reads_for_seq1_and_seq2.fna	genome1	0	0	0
 7seqs.fna/reads_for_seq1_and_seq2.fna	genome2	53.16792	1.4117647	1.3049262
 7seqs.fna/reads_for_seq1_and_seq2.fna	genome3	0	0	0
 7seqs.fna/reads_for_seq1_and_seq2.fna	genome4	0	0	0
-7seqs.fna/reads_for_seq1_and_seq2.fna	genome5	46.832077	1.2435294	0.6862065
+7seqs.fna/reads_for_seq1_and_seq2.fna	genome5	46.832077	1.2435294	0.68620664
 7seqs.fna/reads_for_seq1_and_seq2.fna	genome6	0	0	0
 ",
             )
@@ -1750,14 +1750,14 @@ genome6	0",
 7seqs.fna/reads_for_seq1_and_seq2.1.fq.gz	genome2~seq1	1.4117647	1.3049262
 7seqs.fna/reads_for_seq1_and_seq2.1.fq.gz	genome3~random_sequence_length_11001	0	0
 7seqs.fna/reads_for_seq1_and_seq2.1.fq.gz	genome4~random_sequence_length_11002	0	0
-7seqs.fna/reads_for_seq1_and_seq2.1.fq.gz	genome5~seq2	1.2435294	0.6862065
+7seqs.fna/reads_for_seq1_and_seq2.1.fq.gz	genome5~seq2	1.2435294	0.68620664
 7seqs.fna/reads_for_seq1_and_seq2.1.fq.gz	genome6~random_sequence_length_11003	0	0
 7seqs.fna/reads_for_seq1_and_seq2.fna	genome1~random_sequence_length_11000	0	0
 7seqs.fna/reads_for_seq1_and_seq2.fna	genome1~random_sequence_length_11010	0	0
 7seqs.fna/reads_for_seq1_and_seq2.fna	genome2~seq1	1.4117647	1.3049262
 7seqs.fna/reads_for_seq1_and_seq2.fna	genome3~random_sequence_length_11001	0	0
 7seqs.fna/reads_for_seq1_and_seq2.fna	genome4~random_sequence_length_11002	0	0
-7seqs.fna/reads_for_seq1_and_seq2.fna	genome5~seq2	1.2435294	0.6862065
+7seqs.fna/reads_for_seq1_and_seq2.fna	genome5~seq2	1.2435294	0.68620664
 7seqs.fna/reads_for_seq1_and_seq2.fna	genome6~random_sequence_length_11003	0	0
 ",
             )
@@ -3573,11 +3573,11 @@ genome6~random_sequence_length_11003	0	0	0
             .satisfies(|observed| assert_equal_table(
                 "Sample	Genome	Covered Bases	Covered Fraction	Mean	Variance	Trimmed Mean	RPKM	Relative Abundance (%)	Length\n\
                 7seqs.fnaVbad_read	unmapped	NA	NA	NA	NA	NA	NA	0	NA\n\
-                7seqs.fnaVbad_read	genome2	899	0.899	1.6764706	0.51357985	1.6788511	500000	50	1000\n\
+                7seqs.fnaVbad_read	genome2	899	0.899	1.6764706	0.51357996	1.6736293	500000	50	1000\n\
                 7seqs.fnaVbad_read	genome6	0	0	0	0	0	0	0	11003\n\
                 7seqs.fnaVbad_read	genome4	0	0	0	0	0	0	0	11002\n\
                 7seqs.fnaVbad_read	genome3	0	0	0	0	0	0	0	11001\n\
-                7seqs.fnaVbad_read	genome5	900	0.9	1.6764706	0.51357985	1.6788511	500000	50	1000\n\
+                7seqs.fnaVbad_read	genome5	900	0.9	1.6764706	0.51357996	1.6736293	500000	50	1000\n\
                 7seqs.fnaVbad_read	genome1	0	0	0	0	0	0	0	22010\n",
                 observed
             ), "table incorrect")

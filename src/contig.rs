@@ -1,7 +1,6 @@
 use std;
 
 use rust_htslib::bam;
-use rust_htslib::bam::record::Cigar;
 
 use bam_generator::*;
 use coverage_takers::*;
@@ -9,6 +8,99 @@ use mosdepth_genome_coverage_estimators::*;
 use nm;
 use FlagFilter;
 use ReadsMapped;
+
+/// Parallel multi-BAM variant of `contig_coverage` for `Send` BAM-file generators.
+/// Processes multiple BAMs concurrently with a bounded worker pool while replaying
+/// results into `coverage_taker` in exact original BAM order (byte-identical output).
+pub fn contig_coverage_parallel<
+    R: NamedBamReader,
+    G: NamedBamReaderGenerator<R> + Send,
+    T: CoverageTaker,
+>(
+    bam_readers: Vec<G>,
+    coverage_taker: &mut T,
+    coverage_estimators: &mut Vec<CoverageEstimator>,
+    print_zero_coverage_contigs: bool,
+    flag_filters: &FlagFilter,
+    threads: u16,
+) -> Vec<ReadsMapped> {
+    let num_bams = bam_readers.len();
+    if num_bams <= 1 || threads <= 1 {
+        return contig_coverage(
+            bam_readers,
+            coverage_taker,
+            coverage_estimators,
+            print_zero_coverage_contigs,
+            flag_filters,
+            threads,
+        );
+    }
+
+    let total_threads = threads as usize;
+    // A single BAM saturates up to ~8 BGZF threads; only fan out across multiple
+    // BAMs when enough threads are available (>= 16) so each worker still gets
+    // ~8 threads and avoids low-concurrency BGZF stalls and extra buffering RAM.
+    let num_workers = (total_threads / 8).min(num_bams);
+    if num_workers <= 1 {
+        return contig_coverage(
+            bam_readers,
+            coverage_taker,
+            coverage_estimators,
+            print_zero_coverage_contigs,
+            flag_filters,
+            threads,
+        );
+    }
+    let threads_per_worker = (total_threads / num_workers).max(1) as u16;
+    debug!(
+        "Processing {} BAM files in parallel with {} workers ({} threads/worker)",
+        num_bams, num_workers, threads_per_worker
+    );
+
+    let queue: std::sync::Mutex<std::collections::VecDeque<(usize, G)>> =
+        std::sync::Mutex::new(bam_readers.into_iter().enumerate().collect());
+    let results: std::sync::Mutex<Vec<Option<(RecordedCoverageTaker, ReadsMapped)>>> =
+        std::sync::Mutex::new((0..num_bams).map(|_| None).collect());
+
+    std::thread::scope(|s| {
+        for _ in 0..num_workers {
+            let queue_ref = &queue;
+            let results_ref = &results;
+            let base_estimators = coverage_estimators.clone();
+            s.spawn(move || loop {
+                let item = {
+                    let mut q = queue_ref.lock().unwrap();
+                    q.pop_front()
+                };
+                let (idx, bam_gen) = match item {
+                    Some(v) => v,
+                    None => break,
+                };
+                let mut local_estimators = base_estimators.clone();
+                let mut recorder = RecordedCoverageTaker::new();
+                let mut rm = contig_coverage(
+                    vec![bam_gen],
+                    &mut recorder,
+                    &mut local_estimators,
+                    print_zero_coverage_contigs,
+                    flag_filters,
+                    threads_per_worker,
+                );
+                let reads_mapped = rm.pop().expect("Expected 1 ReadsMapped per BAM");
+                let mut res = results_ref.lock().unwrap();
+                res[idx] = Some((recorder, reads_mapped));
+            });
+        }
+    });
+
+    let mut reads_mapped_vector = Vec::with_capacity(num_bams);
+    for slot in results.into_inner().unwrap() {
+        let (recorder, reads_mapped) = slot.expect("Missing parallel BAM result");
+        recorder.replay_into(coverage_taker);
+        reads_mapped_vector.push(reads_mapped);
+    }
+    reads_mapped_vector
+}
 
 pub fn contig_coverage<R: NamedBamReader, G: NamedBamReaderGenerator<R>, T: CoverageTaker>(
     bam_readers: Vec<G>,
@@ -43,8 +135,8 @@ pub fn contig_coverage<R: NamedBamReader, G: NamedBamReaderGenerator<R>, T: Cove
              coverage_estimators: &mut Vec<CoverageEstimator>,
              ups_and_downs: &[i32],
              num_mapped_reads_in_current_contig,
-             total_edit_distance_in_current_contig,
-             total_indels_in_current_contig,
+             total_edit_distance_in_current_contig: u64,
+             total_indels_in_current_contig: u64,
              sum_identity_in_current_contig: &mut f64,
              num_mapped_reads_total: &mut u64| {
                 if last_tid != -2 {
@@ -52,14 +144,14 @@ pub fn contig_coverage<R: NamedBamReader, G: NamedBamReaderGenerator<R>, T: Cove
                         "Found {num_mapped_reads_in_current_contig} reads mapped to tid {last_tid}, with total edit \
                         distance {total_edit_distance_in_current_contig} and {total_indels_in_current_contig} indels"
                     );
-                    for estimator in coverage_estimators.iter_mut() {
-                        estimator.add_contig(
-                            ups_and_downs,
-                            num_mapped_reads_in_current_contig,
-                            total_edit_distance_in_current_contig - total_indels_in_current_contig,
-                            *sum_identity_in_current_contig,
-                        )
-                    }
+                    CoverageEstimator::add_contig_to_estimators(
+                        coverage_estimators,
+                        ups_and_downs,
+                        num_mapped_reads_in_current_contig,
+                        total_edit_distance_in_current_contig
+                            .saturating_sub(total_indels_in_current_contig),
+                        *sum_identity_in_current_contig,
+                    );
                     let coverages: Vec<f32> = coverage_estimators
                         .iter_mut()
                         .map(|estimator| estimator.calculate_coverage(&[0]))
@@ -141,8 +233,9 @@ pub fn contig_coverage<R: NamedBamReader, G: NamedBamReaderGenerator<R>, T: Cove
                         &mut sum_identity_in_current_contig,
                         &mut num_mapped_reads_total,
                     );
-                    ups_and_downs =
-                        vec![0; header.target_len(tid as u32).expect("Corrupt BAM file?") as usize];
+                    let target_len = header.target_len(tid as u32).expect("Corrupt BAM file?") as usize;
+                    ups_and_downs.clear();
+                    ups_and_downs.resize(target_len, 0);
                     debug!(
                         "Working on new reference {}",
                         std::str::from_utf8(target_names[tid as usize]).unwrap()
@@ -154,60 +247,26 @@ pub fn contig_coverage<R: NamedBamReader, G: NamedBamReaderGenerator<R>, T: Cove
                     sum_identity_in_current_contig = 0.0;
                 }
 
-                if !record.is_supplementary() && !record.is_secondary() {
+                let is_primary = !record.is_supplementary() && !record.is_secondary();
+                if is_primary {
                     num_mapped_reads_in_current_contig += 1;
                 }
 
-                // for each chunk of the cigar string
-                trace!(
-                    "read name {:?}",
-                    std::str::from_utf8(record.qname()).unwrap()
+                let (aligned_len, indels) = crate::apply_raw_cigar(
+                    record.raw_cigar(),
+                    record.pos() as usize,
+                    &mut ups_and_downs,
                 );
-                let mut cursor: usize = record.pos() as usize;
-                let mut aligned_len: u64 = 0;
-                for cig in record.cigar().iter() {
-                    trace!("Found cigar {cig:} from {cursor}");
-                    match cig {
-                        Cigar::Match(_) | Cigar::Diff(_) | Cigar::Equal(_) => {
-                            // if M, X, or = increment start and decrement end index
-                            trace!(
-                                "Adding M, X, or = at {} and {}",
-                                cursor,
-                                cursor + cig.len() as usize
-                            );
-                            ups_and_downs[cursor] += 1;
-                            let final_pos = cursor + cig.len() as usize;
-                            if final_pos < ups_and_downs.len() {
-                                // True unless the read hits the contig end.
-                                ups_and_downs[final_pos] -= 1;
-                            }
-                            cursor += cig.len() as usize;
-                            aligned_len += cig.len() as u64;
-                        }
-                        Cigar::Del(_) => {
-                            cursor += cig.len() as usize;
-                            total_indels_in_current_contig += cig.len() as u64;
-                            aligned_len += cig.len() as u64;
-                        }
-                        Cigar::RefSkip(_) => {
-                            // if D or N, move the cursor
-                            cursor += cig.len() as usize;
-                        }
-                        Cigar::Ins(_) => {
-                            total_indels_in_current_contig += cig.len() as u64;
-                            aligned_len += cig.len() as u64;
-                        }
-                        Cigar::SoftClip(_) | Cigar::HardClip(_) | Cigar::Pad(_) => {}
-                    }
-                }
+                total_indels_in_current_contig += indels;
 
-                // Determine the number of mismatching bases in this read by
-                // looking at the NM tag.
-                let edit = nm(&record);
-                total_edit_distance_in_current_contig += edit;
-                if !record.is_supplementary() && !record.is_secondary() && aligned_len > 0 {
-                    sum_identity_in_current_contig +=
-                        (aligned_len as f64 - edit as f64) / aligned_len as f64;
+                // Only scan the NM aux tag when an estimator actually uses mismatches or ANIr.
+                if crate::estimators_need_nm(coverage_estimators) {
+                    let edit = nm(&record);
+                    total_edit_distance_in_current_contig += edit;
+                    if is_primary && aligned_len > 0 {
+                        sum_identity_in_current_contig +=
+                            (aligned_len as f64 - edit as f64) / aligned_len as f64;
+                    }
                 }
 
                 trace!("At end of loop")
@@ -494,7 +553,7 @@ mod tests {
         // From https://bitbucket.org/berkeleylab/metabat/issues/48/jgi_summarize_bam_contig_depths-coverage
         test_with_stream(
             &("7seqs.reads_for_seq1_and_seq2\tgenome2~seq1\t1.4117647\t1.3049262\n".to_owned()
-                + "7seqs.reads_for_seq1_and_seq2\tgenome5~seq2\t1.2435294\t0.6862065\n"),
+                + "7seqs.reads_for_seq1_and_seq2\tgenome5~seq2\t1.2435294\t0.68620664\n"),
             generate_named_bam_readers_from_bam_files(vec![
                 "tests/data/7seqs.reads_for_seq1_and_seq2.bam",
             ]),
@@ -525,7 +584,7 @@ mod tests {
     fn test_variance_estimator_all_bases_covered() {
         // In the past this threw up a underflow error
         test_with_stream(
-            "k141_2005182	k141_2005182	5.107387\n",
+            "k141_2005182	k141_2005182	5.1073875\n",
             generate_named_bam_readers_from_bam_files(vec!["tests/data/k141_2005182.bam"]),
             &mut vec![CoverageEstimator::new_estimator_variance(0.0, 75)],
             false,
@@ -538,7 +597,7 @@ mod tests {
         // In the past this threw up a underflow error
         let reads_mapped = test_with_stream(
             "2seqs.reads_for_seq1_and_seq2	seq1	1.3049262\n\
-               2seqs.reads_for_seq1_and_seq2	seq2	0.6862065\n",
+               2seqs.reads_for_seq1_and_seq2	seq2	0.68620664\n",
             generate_named_bam_readers_from_bam_files(vec![
                 "tests/data/2seqs.reads_for_seq1_and_seq2.bam",
             ]),
@@ -601,6 +660,83 @@ mod tests {
             &mut vec![CoverageEstimator::new_estimator_reads_per_base()],
             true,
             false,
+        );
+    }
+
+    #[test]
+    fn test_parallel_multi_bam_matches_sequential() {
+        let bams = vec![
+            "tests/data/7seqs.reads_for_seq1_and_seq2.bam",
+            "tests/data/7seqs.reads_for_seq1_and_seq2.bam",
+            "tests/data/7seqs.reads_for_seq1_and_seq2.bam",
+        ];
+        let flag_filters = FlagFilter {
+            include_improper_pairs: true,
+            include_secondary: false,
+            include_supplementary: true,
+        };
+        let make_estimators = || {
+            vec![
+                CoverageEstimator::new_estimator_mean(0.0, 75, false),
+                CoverageEstimator::new_estimator_variance(0.0, 75),
+                CoverageEstimator::new_estimator_trimmed_mean(0.05, 0.95, 0.0, 75),
+            ]
+        };
+
+        let mut seq_taker = CoverageTakerType::new_cached_single_float_coverage_taker(3);
+        let mut seq_est = make_estimators();
+        let seq_reads = contig_coverage(
+            generate_named_bam_readers_from_bam_files(bams.clone()),
+            &mut seq_taker,
+            &mut seq_est,
+            true,
+            &flag_filters,
+            1,
+        );
+
+        // threads = 16 forces num_workers = (16 / 8).min(3) = 2, exercising the parallel path.
+        let mut par_taker = CoverageTakerType::new_cached_single_float_coverage_taker(3);
+        let mut par_est = make_estimators();
+        let par_reads = contig_coverage_parallel(
+            generate_named_bam_readers_from_bam_files(bams),
+            &mut par_taker,
+            &mut par_est,
+            true,
+            &flag_filters,
+            16,
+        );
+
+        assert_eq!(seq_reads, par_reads);
+        let seq_file = tempfile::NamedTempFile::new().unwrap();
+        let par_file = tempfile::NamedTempFile::new().unwrap();
+        let mut printer = crate::coverage_printer::CoveragePrinter::DenseCachedCoveragePrinter {
+            entry_type: Some("Contig".to_string()),
+            estimator_headers: Some(vec![
+                "Mean".to_string(),
+                "Variance".to_string(),
+                "Trimmed Mean".to_string(),
+            ]),
+        };
+        printer.finalise_printing(
+            &mut seq_taker,
+            &mut OutputWriter::generate(Some(seq_file.path().to_str().unwrap())),
+            None,
+            &vec![],
+            None,
+            None,
+        );
+        printer.finalise_printing(
+            &mut par_taker,
+            &mut OutputWriter::generate(Some(par_file.path().to_str().unwrap())),
+            None,
+            &vec![],
+            None,
+            None,
+        );
+        assert_eq!(
+            std::fs::read(seq_file.path()).unwrap(),
+            std::fs::read(par_file.path()).unwrap(),
+            "parallel multi-BAM contig output differed from sequential output"
         );
     }
 }
