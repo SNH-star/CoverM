@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::collections::HashMap;
 use std::str;
 
 use nm;
 use FlagFilter;
 
 use rust_htslib::bam;
+#[cfg(test)]
 use rust_htslib::bam::record::Cigar;
 use rust_htslib::bam::Read;
 use rust_htslib::errors::Result as HtslibResult;
@@ -13,7 +13,7 @@ use rust_htslib::errors::Result as HtslibResult;
 const MAPQ_UNAVAILABLE: u8 = 255;
 
 pub struct ReferenceSortedBamFilter {
-    first_set: BTreeMap<Rc<String>, Rc<bam::Record>>,
+    first_set: HashMap<Box<[u8]>, bam::Record>,
     current_reference: i32,
     known_next_read: Option<bam::Record>,
     pub reader: bam::Reader,
@@ -62,7 +62,7 @@ impl ReferenceSortedBamFilter {
         debug!("filtering_single: {filtering_single}, filtering_pairs: {filtering_pairs}");
 
         ReferenceSortedBamFilter {
-            first_set: BTreeMap::new(),
+            first_set: HashMap::new(),
             current_reference: -1,
             known_next_read: None,
             reader,
@@ -112,6 +112,14 @@ impl ReferenceSortedBamFilter {
                     if passes_filter2 == self.filter_out {
                         return res;
                     }
+                } else if !self.filter_out
+                    && !record.is_unmapped()
+                    && !record.is_supplementary()
+                    && !record.is_secondary()
+                    && !self.flag_filters.include_improper_pairs
+                    && !record.is_proper_pair()
+                {
+                    return res;
                 }
                 // else this read shall not pass, try another
             }
@@ -159,63 +167,48 @@ impl ReferenceSortedBamFilter {
                         );
                     }
                     self.current_reference = record.tid();
-                    self.first_set = BTreeMap::new();
+                    self.first_set.clear();
+                    if self.first_set.capacity() > 4096 {
+                        self.first_set.shrink_to(1024);
+                    }
                 }
 
-                let qname = String::from(
-                    str::from_utf8(record.qname()).expect("UTF8 error in conversion of read name"),
-                );
-
-                match self.first_set.remove(&qname) {
+                match self.first_set.remove(record.qname()) {
                     None => {
-                        debug!("Processing qname1 {qname}");
                         if record.mtid() == self.current_reference {
-                            // if tlen is +ve and < threshold
                             // add to first read set
-                            self.first_set
-                                .insert(Rc::new(qname), Rc::new(record.clone()));
+                            let qname_box: Box<[u8]> = record.qname().into();
+                            self.first_set.insert(qname_box, record.clone());
                         // continue the loop without returning as we need to see the second record
                         }
                         // pairs from different contigs are ignored.
                         else {
                             warn!(
                                 "Found a mapping record marked as being a proper pair, \
-                                 but mtid != tid, indicating it was an improper pair. Record was {record:?} with name {qname}");
+                                 but mtid != tid, indicating it was an improper pair. Record was {record:?} with name {:?}",
+                                str::from_utf8(record.qname()).unwrap_or("<invalid-utf8>")
+                            );
                         }
                     }
-                    Some(record1) => {
-                        debug!("Testing qname2 {qname}");
-                        // if filtering single and paired reads then
-                        // both must pass QC, as well as the pair
-                        // together.
-                        let passes_filter = (!self.filter_single_reads
-                            || (single_read_passes_filter(
-                                &record1,
-                                self.min_aligned_length_single,
-                                self.min_percent_identity_single,
-                                self.min_aligned_percent_single,
-                                self.min_mapq_single,
-                            ) && single_read_passes_filter(
-                                record,
-                                self.min_aligned_length_single,
-                                self.min_percent_identity_single,
-                                self.min_aligned_percent_single,
-                                self.min_mapq_single,
-                            )))
-                            && read_pair_passes_filter(
-                                record,
-                                &record1,
-                                self.min_aligned_length_pair,
-                                self.min_percent_identity_pair,
-                                self.min_aligned_percent_pair,
-                                self.min_mapq_single,
-                            );
+                    Some(mut record1) => {
+                        // Compute NM and aligned lengths once per mate, reusing across
+                        // single-read and paired-read checks when both are active.
+                        let passes_filter = pair_and_singles_pass_filter(
+                            &record1,
+                            record,
+                            self.filter_single_reads,
+                            self.min_aligned_length_single,
+                            self.min_percent_identity_single,
+                            self.min_aligned_percent_single,
+                            self.min_mapq_single,
+                            self.min_aligned_length_pair,
+                            self.min_percent_identity_pair,
+                            self.min_aligned_percent_pair,
+                        );
                         if passes_filter == self.filter_out {
                             debug!("Read pair passed QC");
-                            self.known_next_read = Some(record.clone());
-                            record.clone_from(
-                                &Rc::try_unwrap(record1).expect("Cannot get strong RC pointer"),
-                            );
+                            std::mem::swap(record, &mut record1);
+                            self.known_next_read = Some(record1);
                             debug!("Returning..");
                             return Some(Ok(()));
                         } else {
@@ -228,8 +221,8 @@ impl ReferenceSortedBamFilter {
             // No more records, we are finished.
             None
         } else {
-            record.clone_from(self.known_next_read.as_ref().unwrap());
-            self.known_next_read = None;
+            let next_rec = self.known_next_read.take().unwrap();
+            *record = next_rec;
             Some(Ok(()))
         }
     }
@@ -254,54 +247,66 @@ fn single_read_passes_filter(
         return false;
     }
 
-    let edit_distance1 = nm(record);
-
     let (aligned, alignment_columns) = aligned_lengths(record);
-
-    debug!(
-        "num_bases {}, distance {}, perc id {}, percent aligned {}",
-        aligned,
-        edit_distance1,
-        1.0 - edit_distance1 as f32 / alignment_columns as f32,
-        aligned as f32 / record.seq().len() as f32
-    );
-
-    aligned >= min_aligned_length_single
-        && aligned as f32 / record.seq().len() as f32 >= min_aligned_percent_single
-        && 1.0 - edit_distance1 as f32 / alignment_columns as f32 >= min_percent_identity_single
+    if aligned < min_aligned_length_single {
+        return false;
+    }
+    if min_aligned_percent_single > 0.0 {
+        let seq_len = record.seq_len();
+        if seq_len == 0 || (aligned as f32 / seq_len as f32) < min_aligned_percent_single {
+            return false;
+        }
+    }
+    if min_percent_identity_single > 0.0 {
+        let edit_distance1 = nm(record);
+        if alignment_columns == 0
+            || (1.0 - edit_distance1 as f32 / alignment_columns as f32)
+                < min_percent_identity_single
+        {
+            return false;
+        }
+    }
+    true
 }
 
-/// Returns (aligned read bases, alignment columns) for a record.
+/// Returns (aligned read bases, alignment columns) for a record using zero-alloc
+/// raw CIGAR decoding (`op = c & 0xF`, `len = c >> 4`).
 ///
 /// Aligned read bases count only bases from the read itself (M, I, =, X), so
 /// they never exceed the read length; these are used for the minimum aligned
 /// length and aligned percent thresholds. Alignment columns additionally
 /// include deleted reference bases (D), which matches how NM counts edits, and
 /// are used as the denominator for percent identity.
+#[inline]
 fn aligned_lengths(record: &bam::Record) -> (u32, u32) {
     let mut aligned: u32 = 0;
     let mut deleted: u32 = 0;
-    for cig in record.cigar().iter() {
-        match cig {
-            Cigar::Match(i) | Cigar::Ins(i) | Cigar::Diff(i) | Cigar::Equal(i) => {
-                aligned += i;
-            }
-            Cigar::Del(i) => {
-                deleted += i;
-            }
+    for &c in record.raw_cigar() {
+        let op = c & 0xF;
+        let len = c >> 4;
+        match op {
+            // 0 = M, 1 = I, 7 = '=', 8 = X
+            0 | 1 | 7 | 8 => aligned += len,
+            // 2 = D
+            2 => deleted += len,
             _ => {}
         }
     }
     (aligned, aligned + deleted)
 }
 
-fn read_pair_passes_filter(
+#[allow(clippy::too_many_arguments)]
+fn pair_and_singles_pass_filter(
     record1: &bam::Record,
     record2: &bam::Record,
+    filter_single_reads: bool,
+    min_aligned_length_single: u32,
+    min_percent_identity_single: f32,
+    min_aligned_percent_single: f32,
+    min_mapq_single: u8,
     min_aligned_length_pair: u32,
     min_percent_identity_pair: f32,
     min_aligned_percent_pair: f32,
-    min_mapq_single: u8,
 ) -> bool {
     if min_mapq_single != MAPQ_UNAVAILABLE
         && (record1.mapq() < min_mapq_single
@@ -312,29 +317,83 @@ fn read_pair_passes_filter(
         return false;
     }
 
-    let edit_distance1 = nm(record1);
-    let edit_distance2 = nm(record2);
+    let (aligned1, cols1) = aligned_lengths(record1);
+    let (aligned2, cols2) = aligned_lengths(record2);
+    let seq_len1 = record1.seq_len();
+    let seq_len2 = record2.seq_len();
 
-    let (aligned_length1, alignment_columns1) = aligned_lengths(record1);
-    let (aligned_length2, alignment_columns2) = aligned_lengths(record2);
+    let need_nm = (filter_single_reads && min_percent_identity_single > 0.0)
+        || min_percent_identity_pair > 0.0;
+    let (edit1, edit2) = if need_nm {
+        (nm(record1), nm(record2))
+    } else {
+        (0, 0)
+    };
 
-    let aligned = aligned_length1 + aligned_length2;
-    let alignment_columns = alignment_columns1 + alignment_columns2;
-    debug!(
-        "num_bases {} {}, edit distances {} {}, perc id {}, percent aligned {}",
-        aligned_length1,
-        aligned_length2,
-        edit_distance1,
-        edit_distance2,
-        1.0 - ((edit_distance1 + edit_distance2) as f32 / alignment_columns as f32),
-        aligned as f32 / ((record1.seq().len() + record2.seq().len()) as f32)
-    );
+    if filter_single_reads {
+        if aligned1 < min_aligned_length_single || aligned2 < min_aligned_length_single {
+            return false;
+        }
+        if min_aligned_percent_single > 0.0
+            && (seq_len1 == 0
+                || seq_len2 == 0
+                || (aligned1 as f32 / seq_len1 as f32) < min_aligned_percent_single
+                || (aligned2 as f32 / seq_len2 as f32) < min_aligned_percent_single)
+        {
+            return false;
+        }
+        if min_percent_identity_single > 0.0
+            && (cols1 == 0
+                || cols2 == 0
+                || 1.0 - (edit1 as f32 / cols1 as f32) < min_percent_identity_single
+                || 1.0 - (edit2 as f32 / cols2 as f32) < min_percent_identity_single)
+        {
+            return false;
+        }
+    }
 
-    aligned >= min_aligned_length_pair
-        && aligned as f32 / (record1.seq().len() + record2.seq().len()) as f32
-            >= min_aligned_percent_pair
-        && 1.0 - ((edit_distance1 + edit_distance2) as f32 / alignment_columns as f32)
-            >= min_percent_identity_pair
+    let aligned = aligned1 + aligned2;
+    let alignment_columns = cols1 + cols2;
+    if aligned < min_aligned_length_pair {
+        return false;
+    }
+    if min_aligned_percent_pair > 0.0 {
+        let total_seq = seq_len1 + seq_len2;
+        if total_seq == 0 || (aligned as f32 / total_seq as f32) < min_aligned_percent_pair {
+            return false;
+        }
+    }
+    if min_percent_identity_pair > 0.0
+        && (alignment_columns == 0
+            || 1.0 - ((edit1 + edit2) as f32 / alignment_columns as f32)
+                < min_percent_identity_pair)
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+fn read_pair_passes_filter(
+    record1: &bam::Record,
+    record2: &bam::Record,
+    min_aligned_length_pair: u32,
+    min_percent_identity_pair: f32,
+    min_aligned_percent_pair: f32,
+    min_mapq_single: u8,
+) -> bool {
+    pair_and_singles_pass_filter(
+        record1,
+        record2,
+        false,
+        0,
+        0.0,
+        0.0,
+        min_mapq_single,
+        min_aligned_length_pair,
+        min_percent_identity_pair,
+        min_aligned_percent_pair,
+    )
 }
 
 #[cfg(test)]

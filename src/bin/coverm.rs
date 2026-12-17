@@ -432,15 +432,31 @@ fn main() {
             let num_threads: u16 = *m.get_one::<u16>("threads").unwrap();
 
             for (bam, output) in bam_files.iter().zip(output_bam_files.iter()) {
-                let reader = bam::Reader::from_path(bam)
+                // Declare shared htslib ThreadPool before reader and writer so it outlives
+                // both (including writer's final BGZF flush on drop), keeping total worker
+                // threads bounded by num_threads while dynamically balancing reader/writer.
+                let _tpool = if num_threads > 1 {
+                    Some(
+                        rust_htslib::tpool::ThreadPool::new(num_threads as u32)
+                            .expect("Failed to create htslib thread pool"),
+                    )
+                } else {
+                    None
+                };
+                let mut reader = bam::Reader::from_path(bam)
                     .unwrap_or_else(|_| panic!("Unable to find BAM file {}", bam));
                 let header = bam::header::Header::from_template(reader.header());
                 let mut writer =
                     bam::Writer::from_path(output, &header, rust_htslib::bam::Format::Bam)
                         .unwrap_or_else(|_| panic!("Failed to write BAM file {}", output));
-                writer
-                    .set_threads(num_threads as usize)
-                    .expect("Failed to set num threads in writer");
+                if let Some(ref tpool) = _tpool {
+                    reader
+                        .set_thread_pool(tpool)
+                        .expect("Failed to set thread pool in reader");
+                    writer
+                        .set_thread_pool(tpool)
+                        .expect("Failed to set thread pool in writer");
+                }
                 let mut filtered = filter::ReferenceSortedBamFilter::new(
                     reader,
                     filter_params.flag_filters.clone(),
