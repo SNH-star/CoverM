@@ -80,10 +80,11 @@ impl FlagFilter {
 }
 
 pub struct OutputWriter {
-    // Buffered: output is written in many small pieces (one per field), and an
-    // unbuffered File turns each into a write syscall. Flushed, with errors
-    // checked, by CoveragePrinter::finalise_printing.
+    // Buffered for both files and stdout: output is written in many small pieces
+    // (one per field), and an unbuffered writer turns each into a write syscall.
+    // Flushed, with errors checked, by CoveragePrinter::finalise_printing.
     pub output_file: Option<Arc<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>>,
+    stdout_buf: Option<Arc<std::sync::Mutex<std::io::BufWriter<std::io::Stdout>>>>,
 }
 
 impl OutputWriter {
@@ -93,22 +94,36 @@ impl OutputWriter {
             Some(file_path) => {
                 if file_path == "-" {
                     info!("Outputing to STDOUT");
-                    OutputWriter { output_file: None }
+                    OutputWriter {
+                        output_file: None,
+                        stdout_buf: Some(Arc::new(std::sync::Mutex::new(
+                            std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout()),
+                        ))),
+                    }
                 } else {
                     let path = std::path::Path::new(&file_path);
                     info!("Writing output to file: {file_path}");
                     OutputWriter {
                         output_file: Some(Arc::new(std::sync::Mutex::new(
-                            std::io::BufWriter::new(std::fs::File::create(path).unwrap_or_else(
-                                |_| panic!("Failed to create output file: {}", file_path),
-                            )),
+                            std::io::BufWriter::with_capacity(
+                                64 * 1024,
+                                std::fs::File::create(path).unwrap_or_else(|_| {
+                                    panic!("Failed to create output file: {}", file_path)
+                                }),
+                            ),
                         ))),
+                        stdout_buf: None,
                     }
                 }
             }
             None => {
                 debug!("Outputing to STDOUT");
-                OutputWriter { output_file: None }
+                OutputWriter {
+                    output_file: None,
+                    stdout_buf: Some(Arc::new(std::sync::Mutex::new(
+                        std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout()),
+                    ))),
+                }
             }
         }
     }
@@ -117,14 +132,20 @@ impl OutputWriter {
 impl std::io::Write for OutputWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match &mut self.output_file {
-            None => std::io::stdout().write(buf),
             Some(f) => f.lock().expect("failed to unlock output file").write(buf),
+            None => match &mut self.stdout_buf {
+                Some(s) => s.lock().expect("failed to unlock stdout buffer").write(buf),
+                None => std::io::stdout().write(buf),
+            },
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match &mut self.output_file {
-            None => std::io::stdout().flush(),
             Some(f) => f.lock().expect("failed to unlock output file").flush(),
+            None => match &mut self.stdout_buf {
+                Some(s) => s.lock().expect("failed to unlock stdout buffer").flush(),
+                None => std::io::stdout().flush(),
+            },
         }
     }
 }
@@ -133,6 +154,7 @@ impl Clone for OutputWriter {
     fn clone(&self) -> OutputWriter {
         OutputWriter {
             output_file: self.output_file.as_ref().cloned(),
+            stdout_buf: self.stdout_buf.as_ref().cloned(),
         }
     }
 }
