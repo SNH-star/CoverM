@@ -99,7 +99,8 @@ impl ReferenceSortedBamFilter {
                 }
                 let passes_filter1 = !record.is_unmapped()
                     && (self.flag_filters.include_supplementary || !record.is_supplementary())
-                    && (self.flag_filters.include_secondary || !record.is_secondary());
+                    && (self.flag_filters.include_secondary || !record.is_secondary())
+                    && (self.flag_filters.include_improper_pairs || record.is_proper_pair());
                 if passes_filter1 {
                     let passes_filter2 = single_read_passes_filter(
                         record,
