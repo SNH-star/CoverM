@@ -1,6 +1,5 @@
 use nm;
 use rust_htslib::bam;
-use rust_htslib::bam::record::Cigar;
 use std;
 use std::process;
 use FlagFilter;
@@ -140,22 +139,20 @@ pub fn mosdepth_genome_coverage_with_contig_names<
                             debug!(
                                 "Found {num_mapped_reads_in_current_contig} reads mapped to tid {last_tid}"
                             );
-                            for ref mut coverage_estimator in
-                                per_genome_coverage_estimators[genome_index].iter_mut()
-                            {
-                                coverage_estimator.add_contig(
-                                    &ups_and_downs,
-                                    num_mapped_reads_in_current_contig,
-                                    total_edit_distance_in_current_contig
-                                        - total_indels_in_current_contig,
-                                    sum_identity_in_current_contig,
-                                );
-                            }
+                            CoverageEstimator::add_contig_to_estimators(
+                                &mut per_genome_coverage_estimators[genome_index],
+                                &ups_and_downs,
+                                num_mapped_reads_in_current_contig,
+                                total_edit_distance_in_current_contig
+                                    .saturating_sub(total_indels_in_current_contig),
+                                sum_identity_in_current_contig,
+                            );
                         }
                     }
 
-                    ups_and_downs =
-                        vec![0; header.target_len(tid).expect("Corrupt BAM file?") as usize];
+                    let target_len = header.target_len(tid).expect("Corrupt BAM file?") as usize;
+                    ups_and_downs.clear();
+                    ups_and_downs.resize(target_len, 0);
                     num_mapped_reads_in_current_contig = 0;
                     total_edit_distance_in_current_contig = 0;
                     total_indels_in_current_contig = 0;
@@ -164,62 +161,29 @@ pub fn mosdepth_genome_coverage_with_contig_names<
                     seen_ref_ids.insert(tid);
                 }
 
-                // TODO: move below into a function for code-reuse purposes.
                 // Add coverage info for the current record
-                // for each chunk of the cigar string
                 match reference_number_to_genome_index[tid as usize] {
                     None => {}
                     Some(genome_index) => {
-                        reads_mapped_in_each_genome[genome_index] += 1;
-                        num_mapped_reads_in_current_contig += 1;
-                        trace!(
-                            "read name {:?}",
-                            std::str::from_utf8(record.qname()).unwrap()
-                        );
-                        let mut cursor: usize = record.pos() as usize;
-                        let mut aligned_len: u64 = 0;
-                        for cig in record.cigar().iter() {
-                            trace!("Found cigar {cig:} from {cursor}");
-                            match cig {
-                                Cigar::Match(_) | Cigar::Diff(_) | Cigar::Equal(_) => {
-                                    // if M, X, or =, increment start and decrement end index
-                                    trace!(
-                                        "Adding M, X, or =, at {} and {}",
-                                        cursor,
-                                        cursor + cig.len() as usize
-                                    );
-                                    ups_and_downs[cursor] += 1;
-                                    let final_pos = cursor + cig.len() as usize;
-                                    if final_pos < ups_and_downs.len() {
-                                        // True unless the read hits the contig end.
-                                        ups_and_downs[final_pos] -= 1;
-                                    }
-                                    cursor += cig.len() as usize;
-                                    aligned_len += cig.len() as u64;
-                                }
-                                Cigar::Del(_) => {
-                                    cursor += cig.len() as usize;
-                                    total_indels_in_current_contig += cig.len() as u64;
-                                    aligned_len += cig.len() as u64;
-                                }
-                                Cigar::RefSkip(_) => {
-                                    cursor += cig.len() as usize;
-                                }
-                                Cigar::Ins(_) => {
-                                    total_indels_in_current_contig += cig.len() as u64;
-                                    aligned_len += cig.len() as u64;
-                                }
-                                Cigar::SoftClip(_) | Cigar::HardClip(_) | Cigar::Pad(_) => {}
-                            }
+                        let is_primary = !record.is_supplementary() && !record.is_secondary();
+                        if is_primary {
+                            reads_mapped_in_each_genome[genome_index] += 1;
+                            num_mapped_reads_in_current_contig += 1;
                         }
+                        let (aligned_len, indels) = crate::apply_raw_cigar(
+                            record.raw_cigar(),
+                            record.pos() as usize,
+                            &mut ups_and_downs,
+                        );
+                        total_indels_in_current_contig += indels;
 
-                        // Determine the number of mismatching bases in this read by
-                        // looking at the NM tag.
-                        let edit = nm(&record);
-                        total_edit_distance_in_current_contig += edit;
-                        if !record.is_supplementary() && aligned_len > 0 {
-                            sum_identity_in_current_contig +=
-                                (aligned_len as f64 - edit as f64) / aligned_len as f64;
+                        if crate::estimators_need_nm(coverage_estimators) {
+                            let edit = nm(&record);
+                            total_edit_distance_in_current_contig += edit;
+                            if is_primary && aligned_len > 0 {
+                                sum_identity_in_current_contig +=
+                                    (aligned_len as f64 - edit as f64) / aligned_len as f64;
+                            }
                         }
                     }
                 }
@@ -235,16 +199,14 @@ pub fn mosdepth_genome_coverage_with_contig_names<
         } else {
             // Record the last contig
             if let Some(genome_index) = reference_number_to_genome_index[last_tid as usize] {
-                for ref mut coverage_estimator in
-                    per_genome_coverage_estimators[genome_index].iter_mut()
-                {
-                    coverage_estimator.add_contig(
-                        &ups_and_downs,
-                        num_mapped_reads_in_current_contig,
-                        total_edit_distance_in_current_contig - total_indels_in_current_contig,
-                        sum_identity_in_current_contig,
-                    )
-                }
+                CoverageEstimator::add_contig_to_estimators(
+                    &mut per_genome_coverage_estimators[genome_index],
+                    &ups_and_downs,
+                    num_mapped_reads_in_current_contig,
+                    total_edit_distance_in_current_contig
+                        .saturating_sub(total_indels_in_current_contig),
+                    sum_identity_in_current_contig,
+                );
             }
 
             // Print the coverages of each genome
@@ -347,14 +309,13 @@ fn print_last_genomes<T: CoverageTaker>(
     tid_to_print_zeros_to: u32,
 ) -> bool {
     //    debug!("ups_and_downs {:?}", &ups_and_downs);
-    for coverage_estimator in coverage_estimators.iter_mut() {
-        coverage_estimator.add_contig(
-            ups_and_downs,
-            num_mapped_reads_in_current_contig,
-            total_edit_distance_in_current_contig - total_indels_in_current_contig,
-            sum_identity_in_current_contig,
-        );
-    }
+    CoverageEstimator::add_contig_to_estimators(
+        coverage_estimators,
+        ups_and_downs,
+        num_mapped_reads_in_current_contig,
+        total_edit_distance_in_current_contig.saturating_sub(total_indels_in_current_contig),
+        sum_identity_in_current_contig,
+    );
 
     // Determine coverage of previous genome
     let coverages: Vec<f32> = coverage_estimators
@@ -582,15 +543,14 @@ pub fn mosdepth_genome_coverage<
                         debug!(
                             "Found {num_mapped_reads_in_current_contig} reads mapped to tid {last_tid}"
                         );
-                        for ref mut coverage_estimator in coverage_estimators.iter_mut() {
-                            coverage_estimator.add_contig(
-                                &ups_and_downs,
-                                num_mapped_reads_in_current_contig,
-                                total_edit_distance_in_current_contig
-                                    - total_indels_in_current_contig,
-                                sum_identity_in_current_contig,
-                            );
-                        }
+                        CoverageEstimator::add_contig_to_estimators(
+                            coverage_estimators,
+                            &ups_and_downs,
+                            num_mapped_reads_in_current_contig,
+                            total_edit_distance_in_current_contig
+                                .saturating_sub(total_indels_in_current_contig),
+                            sum_identity_in_current_contig,
+                        );
                         // Collect the length of reference sequences from this
                         // genome that had no hits that were just skipped over.
                         debug!("Filling unobserved from {last_tid} to {tid}");
@@ -659,8 +619,9 @@ pub fn mosdepth_genome_coverage<
                         );
                     }
 
-                    ups_and_downs =
-                        vec![0; header.target_len(tid).expect("Corrupt BAM file?") as usize];
+                    let target_len = header.target_len(tid).expect("Corrupt BAM file?") as usize;
+                    ups_and_downs.clear();
+                    ups_and_downs.resize(target_len, 0);
                     num_mapped_reads_in_current_contig = 0;
                     total_edit_distance_in_current_contig = 0;
                     total_indels_in_current_contig = 0;
@@ -669,61 +630,26 @@ pub fn mosdepth_genome_coverage<
                 }
 
                 // Add coverage info for the current record
-                // for each chunk of the cigar string
-                trace!(
-                    "read name {:?}",
-                    std::str::from_utf8(record.qname()).unwrap()
-                );
-                if !record.is_supplementary() {
-                    // Supplementary reads are marked primary, so exclude
-                    // supplementary mappings to avoid double counting.
+                let is_primary = !record.is_supplementary() && !record.is_secondary();
+                if is_primary {
+                    // Exclude supplementary and secondary alignments to avoid double counting.
                     num_mapped_reads_in_current_contig += 1;
                     num_mapped_reads_in_current_genome += 1;
                 }
-                let mut cursor: usize = record.pos() as usize;
-                let mut aligned_len: u64 = 0;
-                for cig in record.cigar().iter() {
-                    trace!("Found cigar {cig:} from {cursor}");
-                    match cig {
-                        Cigar::Match(_) | Cigar::Diff(_) | Cigar::Equal(_) => {
-                            // if M, X, or =, increment start and decrement end index
-                            trace!(
-                                "Adding M, X, or =, at {} and {}",
-                                cursor,
-                                cursor + cig.len() as usize
-                            );
-                            ups_and_downs[cursor] += 1;
-                            let final_pos = cursor + cig.len() as usize;
-                            if final_pos < ups_and_downs.len() {
-                                // True unless the read hits the contig end.
-                                ups_and_downs[final_pos] -= 1;
-                            }
-                            cursor += cig.len() as usize;
-                            aligned_len += cig.len() as u64;
-                        }
-                        Cigar::Del(_) => {
-                            cursor += cig.len() as usize;
-                            total_indels_in_current_contig += cig.len() as u64;
-                            aligned_len += cig.len() as u64;
-                        }
-                        Cigar::RefSkip(_) => {
-                            cursor += cig.len() as usize;
-                        }
-                        Cigar::Ins(_) => {
-                            total_indels_in_current_contig += cig.len() as u64;
-                            aligned_len += cig.len() as u64;
-                        }
-                        Cigar::SoftClip(_) | Cigar::HardClip(_) | Cigar::Pad(_) => {}
-                    }
-                }
+                let (aligned_len, indels) = crate::apply_raw_cigar(
+                    record.raw_cigar(),
+                    record.pos() as usize,
+                    &mut ups_and_downs,
+                );
+                total_indels_in_current_contig += indels;
 
-                // Determine the number of mismatching bases in this read by
-                // looking at the NM tag.
-                let edit = nm(&record);
-                total_edit_distance_in_current_contig += edit;
-                if !record.is_supplementary() && !record.is_secondary() && aligned_len > 0 {
-                    sum_identity_in_current_contig +=
-                        (aligned_len as f64 - edit as f64) / aligned_len as f64;
+                if crate::estimators_need_nm(coverage_estimators) {
+                    let edit = nm(&record);
+                    total_edit_distance_in_current_contig += edit;
+                    if is_primary && aligned_len > 0 {
+                        sum_identity_in_current_contig +=
+                            (aligned_len as f64 - edit as f64) / aligned_len as f64;
+                    }
                 }
             }
         }

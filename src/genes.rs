@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 
 use rust_htslib::bam;
-use rust_htslib::bam::record::Cigar;
 
 use bam_generator::*;
 use coverage_takers::*;
@@ -250,8 +249,9 @@ pub fn gene_coverage<R: NamedBamReader, G: NamedBamReaderGenerator<R>, T: Covera
                     coverage_taker,
                     print_zero_coverage_genes,
                 );
-                ups_and_downs =
-                    vec![0; header.target_len(tid as u32).expect("Corrupt BAM file?") as usize];
+                let target_len = header.target_len(tid as u32).expect("Corrupt BAM file?") as usize;
+                ups_and_downs.clear();
+                ups_and_downs.resize(target_len, 0);
                 last_tid = tid;
                 read_starts.clear();
                 read_is_primary.clear();
@@ -264,38 +264,22 @@ pub fn gene_coverage<R: NamedBamReader, G: NamedBamReaderGenerator<R>, T: Covera
                 num_mapped_reads_total += 1;
             }
 
-            let mut cursor: usize = record.pos() as usize;
-            let mut aligned_len: u64 = 0;
-            let mut indels: u64 = 0;
-            let contig_len = ups_and_downs.len();
-            for cig in record.cigar().iter() {
-                match cig {
-                    Cigar::Match(_) | Cigar::Diff(_) | Cigar::Equal(_) => {
-                        ups_and_downs[cursor] += 1;
-                        let final_pos = cursor + cig.len() as usize;
-                        if final_pos < contig_len {
-                            ups_and_downs[final_pos] -= 1;
-                        }
-                        cursor += cig.len() as usize;
-                        aligned_len += cig.len() as u64;
-                    }
-                    Cigar::Del(_) => {
-                        cursor += cig.len() as usize;
-                        indels += cig.len() as u64;
-                        aligned_len += cig.len() as u64;
-                    }
-                    Cigar::RefSkip(_) => {
-                        cursor += cig.len() as usize;
-                    }
-                    Cigar::Ins(_) => {
-                        indels += cig.len() as u64;
-                        aligned_len += cig.len() as u64;
-                    }
-                    Cigar::SoftClip(_) | Cigar::HardClip(_) | Cigar::Pad(_) => {}
-                }
+            // Skip per-read CIGAR/NM work on contigs that contain no genes.
+            if genes_by_tid.get(tid as usize).map_or(true, |g| g.is_empty()) {
+                continue;
             }
 
-            let edit = nm(&record);
+            let (aligned_len, indels) = crate::apply_raw_cigar(
+                record.raw_cigar(),
+                record.pos() as usize,
+                &mut ups_and_downs,
+            );
+
+            let edit = if crate::estimators_need_nm(coverage_estimators) {
+                nm(&record)
+            } else {
+                0
+            };
             read_starts.push(record.pos() as u64);
             read_is_primary.push(if is_primary { 1 } else { 0 });
             // Number of substitutions (NM minus indel length).
@@ -494,16 +478,35 @@ fn emit_genes_for_contig<T: CoverageTaker>(
 
     // Prefix sums over the per-read contributions, so that the values for an
     // arbitrary span of read start positions can be computed in O(log n).
+    // Paired filtering can emit (mate1, mate2) slightly out of coordinate order
+    // across overlapping pairs; sort by read start only when needed.
     let n = read_starts.len();
     let mut prefix_primary = vec![0u64; n + 1];
     let mut prefix_mismatches = vec![0u64; n + 1];
     let mut prefix_identity = vec![0f64; n + 1];
-    for i in 0..n {
-        prefix_primary[i + 1] = prefix_primary[i] + read_is_primary[i];
-        prefix_mismatches[i + 1] = prefix_mismatches[i] + read_mismatches[i];
-        prefix_identity[i + 1] = prefix_identity[i] + read_identities[i];
-    }
+    let sorted_starts: Vec<u64>;
+    let starts_slice: &[u64] = if read_starts.windows(2).all(|w| w[0] <= w[1]) {
+        for i in 0..n {
+            prefix_primary[i + 1] = prefix_primary[i] + read_is_primary[i];
+            prefix_mismatches[i + 1] = prefix_mismatches[i] + read_mismatches[i];
+            prefix_identity[i + 1] = prefix_identity[i] + read_identities[i];
+        }
+        read_starts
+    } else {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by_key(|&i| read_starts[i]);
+        let mut s = Vec::with_capacity(n);
+        for (pos, &idx) in order.iter().enumerate() {
+            s.push(read_starts[idx]);
+            prefix_primary[pos + 1] = prefix_primary[pos] + read_is_primary[idx];
+            prefix_mismatches[pos + 1] = prefix_mismatches[pos] + read_mismatches[idx];
+            prefix_identity[pos + 1] = prefix_identity[pos] + read_identities[idx];
+        }
+        sorted_starts = s;
+        &sorted_starts
+    };
 
+    let mut gene_ups_and_downs: Vec<i32> = Vec::new();
     for gene in genes {
         let start = gene.start;
         let end = gene.end.min(contig_len);
@@ -514,27 +517,27 @@ fn emit_genes_for_contig<T: CoverageTaker>(
 
         // Build a delta-encoded coverage array for the gene region whose
         // cumulative sums reproduce the true coverage within the gene.
-        let mut gene_ups_and_downs = vec![0i32; len];
+        gene_ups_and_downs.clear();
+        gene_ups_and_downs.resize(len, 0);
         gene_ups_and_downs[0] = coverage_at_base[start];
         if len > 1 {
             gene_ups_and_downs[1..len].copy_from_slice(&ups_and_downs[(start + 1)..end]);
         }
 
         // Reads assigned to this gene by leftmost mapped position.
-        let lo = read_starts.partition_point(|&x| (x as usize) < start);
-        let hi = read_starts.partition_point(|&x| (x as usize) < end);
+        let lo = starts_slice.partition_point(|&x| (x as usize) < start);
+        let hi = starts_slice.partition_point(|&x| (x as usize) < end);
         let num_mapped_reads = prefix_primary[hi] - prefix_primary[lo];
         let mismatches = prefix_mismatches[hi] - prefix_mismatches[lo];
         let sum_identity = prefix_identity[hi] - prefix_identity[lo];
 
-        for estimator in coverage_estimators.iter_mut() {
-            estimator.add_contig(
-                &gene_ups_and_downs,
-                num_mapped_reads,
-                mismatches,
-                sum_identity,
-            );
-        }
+        CoverageEstimator::add_contig_to_estimators(
+            coverage_estimators,
+            &gene_ups_and_downs,
+            num_mapped_reads,
+            mismatches,
+            sum_identity,
+        );
         let coverages: Vec<f32> = coverage_estimators
             .iter_mut()
             .map(|estimator| estimator.calculate_coverage(&[0]))

@@ -1,7 +1,6 @@
 use std;
 
 use rust_htslib::bam;
-use rust_htslib::bam::record::Cigar;
 
 use bam_generator::*;
 use coverage_takers::*;
@@ -43,8 +42,8 @@ pub fn contig_coverage<R: NamedBamReader, G: NamedBamReaderGenerator<R>, T: Cove
              coverage_estimators: &mut Vec<CoverageEstimator>,
              ups_and_downs: &[i32],
              num_mapped_reads_in_current_contig,
-             total_edit_distance_in_current_contig,
-             total_indels_in_current_contig,
+             total_edit_distance_in_current_contig: u64,
+             total_indels_in_current_contig: u64,
              sum_identity_in_current_contig: &mut f64,
              num_mapped_reads_total: &mut u64| {
                 if last_tid != -2 {
@@ -52,14 +51,14 @@ pub fn contig_coverage<R: NamedBamReader, G: NamedBamReaderGenerator<R>, T: Cove
                         "Found {num_mapped_reads_in_current_contig} reads mapped to tid {last_tid}, with total edit \
                         distance {total_edit_distance_in_current_contig} and {total_indels_in_current_contig} indels"
                     );
-                    for estimator in coverage_estimators.iter_mut() {
-                        estimator.add_contig(
-                            ups_and_downs,
-                            num_mapped_reads_in_current_contig,
-                            total_edit_distance_in_current_contig - total_indels_in_current_contig,
-                            *sum_identity_in_current_contig,
-                        )
-                    }
+                    CoverageEstimator::add_contig_to_estimators(
+                        coverage_estimators,
+                        ups_and_downs,
+                        num_mapped_reads_in_current_contig,
+                        total_edit_distance_in_current_contig
+                            .saturating_sub(total_indels_in_current_contig),
+                        *sum_identity_in_current_contig,
+                    );
                     let coverages: Vec<f32> = coverage_estimators
                         .iter_mut()
                         .map(|estimator| estimator.calculate_coverage(&[0]))
@@ -141,8 +140,9 @@ pub fn contig_coverage<R: NamedBamReader, G: NamedBamReaderGenerator<R>, T: Cove
                         &mut sum_identity_in_current_contig,
                         &mut num_mapped_reads_total,
                     );
-                    ups_and_downs =
-                        vec![0; header.target_len(tid as u32).expect("Corrupt BAM file?") as usize];
+                    let target_len = header.target_len(tid as u32).expect("Corrupt BAM file?") as usize;
+                    ups_and_downs.clear();
+                    ups_and_downs.resize(target_len, 0);
                     debug!(
                         "Working on new reference {}",
                         std::str::from_utf8(target_names[tid as usize]).unwrap()
@@ -154,60 +154,26 @@ pub fn contig_coverage<R: NamedBamReader, G: NamedBamReaderGenerator<R>, T: Cove
                     sum_identity_in_current_contig = 0.0;
                 }
 
-                if !record.is_supplementary() && !record.is_secondary() {
+                let is_primary = !record.is_supplementary() && !record.is_secondary();
+                if is_primary {
                     num_mapped_reads_in_current_contig += 1;
                 }
 
-                // for each chunk of the cigar string
-                trace!(
-                    "read name {:?}",
-                    std::str::from_utf8(record.qname()).unwrap()
+                let (aligned_len, indels) = crate::apply_raw_cigar(
+                    record.raw_cigar(),
+                    record.pos() as usize,
+                    &mut ups_and_downs,
                 );
-                let mut cursor: usize = record.pos() as usize;
-                let mut aligned_len: u64 = 0;
-                for cig in record.cigar().iter() {
-                    trace!("Found cigar {cig:} from {cursor}");
-                    match cig {
-                        Cigar::Match(_) | Cigar::Diff(_) | Cigar::Equal(_) => {
-                            // if M, X, or = increment start and decrement end index
-                            trace!(
-                                "Adding M, X, or = at {} and {}",
-                                cursor,
-                                cursor + cig.len() as usize
-                            );
-                            ups_and_downs[cursor] += 1;
-                            let final_pos = cursor + cig.len() as usize;
-                            if final_pos < ups_and_downs.len() {
-                                // True unless the read hits the contig end.
-                                ups_and_downs[final_pos] -= 1;
-                            }
-                            cursor += cig.len() as usize;
-                            aligned_len += cig.len() as u64;
-                        }
-                        Cigar::Del(_) => {
-                            cursor += cig.len() as usize;
-                            total_indels_in_current_contig += cig.len() as u64;
-                            aligned_len += cig.len() as u64;
-                        }
-                        Cigar::RefSkip(_) => {
-                            // if D or N, move the cursor
-                            cursor += cig.len() as usize;
-                        }
-                        Cigar::Ins(_) => {
-                            total_indels_in_current_contig += cig.len() as u64;
-                            aligned_len += cig.len() as u64;
-                        }
-                        Cigar::SoftClip(_) | Cigar::HardClip(_) | Cigar::Pad(_) => {}
-                    }
-                }
+                total_indels_in_current_contig += indels;
 
-                // Determine the number of mismatching bases in this read by
-                // looking at the NM tag.
-                let edit = nm(&record);
-                total_edit_distance_in_current_contig += edit;
-                if !record.is_supplementary() && !record.is_secondary() && aligned_len > 0 {
-                    sum_identity_in_current_contig +=
-                        (aligned_len as f64 - edit as f64) / aligned_len as f64;
+                // Only scan the NM aux tag when an estimator actually uses mismatches or ANIr.
+                if crate::estimators_need_nm(coverage_estimators) {
+                    let edit = nm(&record);
+                    total_edit_distance_in_current_contig += edit;
+                    if is_primary && aligned_len > 0 {
+                        sum_identity_in_current_contig +=
+                            (aligned_len as f64 - edit as f64) / aligned_len as f64;
+                    }
                 }
 
                 trace!("At end of loop")

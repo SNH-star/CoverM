@@ -159,6 +159,75 @@ impl Clone for OutputWriter {
     }
 }
 
+/// Returns true if any estimator in `estimators` uses per-read NM edit distance
+/// (either `MeanGenomeCoverageEstimator { exclude_mismatches: true, .. }` or
+/// `AverageIdentityEstimator`). Skipping `nm(&record)` when false avoids an
+/// FFI aux-tag linear scan on every mapped read.
+pub(crate) fn estimators_need_nm(
+    estimators: &[mosdepth_genome_coverage_estimators::CoverageEstimator],
+) -> bool {
+    estimators.iter().any(|e| {
+        matches!(
+            e,
+            mosdepth_genome_coverage_estimators::CoverageEstimator::MeanGenomeCoverageEstimator {
+                exclude_mismatches: true,
+                ..
+            } | mosdepth_genome_coverage_estimators::CoverageEstimator::AverageIdentityEstimator { .. }
+        )
+    })
+}
+
+/// Zero-allocation CIGAR traversal directly over htslib's packed `u32` CIGAR
+/// array (`op = c & 0xF`, `len = c >> 4`). Updates `ups_and_downs` delta array
+/// and returns `(aligned_len, indels)` matching `Cigar` enum traversal identically.
+#[inline]
+pub(crate) fn apply_raw_cigar(
+    raw_cigar: &[u32],
+    start_pos: usize,
+    ups_and_downs: &mut [i32],
+) -> (u64, u64) {
+    let mut cursor = start_pos;
+    let mut aligned_len: u64 = 0;
+    let mut indels: u64 = 0;
+    let contig_len = ups_and_downs.len();
+    for &c in raw_cigar {
+        let op = c & 0xF;
+        let len = (c >> 4) as usize;
+        match op {
+            // 0 = M, 7 = '=', 8 = X
+            0 | 7 | 8 => {
+                if cursor < contig_len {
+                    ups_and_downs[cursor] += 1;
+                }
+                let final_pos = cursor + len;
+                if final_pos < contig_len {
+                    ups_and_downs[final_pos] -= 1;
+                }
+                cursor = final_pos;
+                aligned_len += len as u64;
+            }
+            // 2 = D
+            2 => {
+                cursor += len;
+                indels += len as u64;
+                aligned_len += len as u64;
+            }
+            // 3 = N (RefSkip)
+            3 => {
+                cursor += len;
+            }
+            // 1 = I
+            1 => {
+                indels += len as u64;
+                aligned_len += len as u64;
+            }
+            // 4 = S, 5 = H, 6 = P
+            _ => {}
+        }
+    }
+    (aligned_len, indels)
+}
+
 // Verbose to do this many times throughout the code so making a function to
 // abstract.
 fn nm(record: &rust_htslib::bam::Record) -> u64 {
